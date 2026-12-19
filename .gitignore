@@ -3,3 +3,5 @@
 oauth_state.db*
 .jref/
 repo*
+__pycache__/
+*.py[cod]

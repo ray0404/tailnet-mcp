@@ -1,7 +1,7 @@
 [project]
 name = "tailnet-control-bridge"
-version = "0.1.0"
-description = "FastMCP streamable-HTTP server with SQLite-backed OAuth 2.1 PIN consent for Termux and Tailnet SSH commands"
+version = "0.2.0"
+description = "FastMCP streamable-HTTP server with hardened SQLite-backed OAuth 2.1 PIN consent for Termux and Tailnet SSH"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
