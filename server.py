@@ -4,8 +4,11 @@ import logging
 import os
 import re
 import secrets
+import shlex
+import signal
 import sqlite3
 import subprocess
+import threading
 import time
 from pathlib import Path
 from starlette.requests import Request
@@ -37,8 +40,30 @@ CONSENT_MAX_FAILURES_PER_IP = 5
 CONSENT_MAX_FAILURES_PER_TXN = 5
 CONSENT_MAX_FAILURES_GLOBAL = 10
 
+SQLITE_TIMEOUT_SECONDS = 10.0
+SQLITE_BUSY_TIMEOUT_MS = 10000
+TAILSCALE_CACHE_TTL_SECONDS = 15.0
+SSH_MULTIPLEX_ENABLED = os.environ.get("MCP_SSH_MULTIPLEX", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+SSH_CONTROL_PERSIST_SECONDS = max(
+    0, int(os.environ.get("MCP_SSH_CONTROL_PERSIST", "120"))
+)
+SSH_CONTROL_PATH = os.environ.get("MCP_SSH_CONTROL_PATH", "%d/.ssh/cm-%C")
+STATELESS_HTTP = os.environ.get("MCP_STATELESS_HTTP", "0").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9:][A-Za-z0-9._:%\[\]-]*$")
 _SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+_tailscale_cache_lock = threading.Lock()
+_tailscale_cache: tuple[float, list[dict]] | None = None
 
 logger = logging.getLogger("tailnet_mcp")
 if not logger.handlers:
@@ -121,6 +146,83 @@ def _validate_ssh_inputs(host: str, user: str) -> str | None:
     return None
 
 
+def _build_remote_command(command: str, cwd: str | None) -> tuple[str | None, str | None]:
+    if not cwd:
+        return command, None
+    if any(ch in cwd for ch in ("\x00", "\r", "\n")):
+        return None, "Invalid cwd: must not contain newlines or null bytes."
+    if cwd == "~":
+        cd_target = "~"
+    elif cwd.startswith("~/"):
+        cd_target = f"~/{shlex.quote(cwd[2:])}"
+    else:
+        cd_target = shlex.quote(cwd)
+    return f"cd -- {cd_target} && {{\n{command}\n}}", None
+
+
+def _build_ssh_cmd(target: str, remote_command: str) -> list[str]:
+    ssh_cmd = [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=10",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+    ]
+    if SSH_MULTIPLEX_ENABLED:
+        ssh_cmd.extend(
+            [
+                "-o", "ControlMaster=auto",
+                "-o", f"ControlPersist={SSH_CONTROL_PERSIST_SECONDS}",
+                "-o", f"ControlPath={SSH_CONTROL_PATH}",
+            ]
+        )
+    ssh_cmd.extend(["--", target, remote_command])
+    return ssh_cmd
+
+
+def _kill_process_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _run_with_process_group(
+    cmd: str | list[str],
+    *,
+    shell: bool,
+    cwd: str | None = None,
+    timeout: int,
+) -> tuple[int | None, str, str, bool, bool]:
+    """Run a command in its own session and kill the full process group on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        shell=shell,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        raw_out, raw_err = proc.communicate(timeout=timeout)
+        stdout, stderr, truncated = _bound_output(raw_out, raw_err)
+        return proc.returncode, stdout, stderr, False, truncated
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_group(proc.pid)
+        try:
+            raw_out, raw_err = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            raw_out, raw_err = exc.stdout, exc.stderr
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        stdout, stderr, truncated = _bound_output(raw_out, raw_err)
+        return None, stdout, stderr, True, truncated
+
+
 def _parse_ssh_config_hosts(config_path: Path | None = None) -> list[str]:
     path = config_path if config_path is not None else Path.home() / ".ssh" / "config"
     if not path.is_file():
@@ -147,7 +249,30 @@ def _parse_ssh_config_hosts(config_path: Path | None = None) -> list[str]:
     return hosts
 
 
-def _query_tailscale_peers(online_only: bool = False) -> tuple[list[dict], str | None]:
+def _clear_tailscale_cache() -> None:
+    global _tailscale_cache
+    with _tailscale_cache_lock:
+        _tailscale_cache = None
+
+
+def _filter_tailscale_peers(peers: list[dict], online_only: bool) -> list[dict]:
+    if not online_only:
+        return [dict(item) for item in peers]
+    return [dict(item) for item in peers if item["online"]]
+
+
+def _query_tailscale_peers(
+    online_only: bool = False, refresh: bool = False
+) -> tuple[list[dict], str | None]:
+    global _tailscale_cache
+    now = time.monotonic()
+    if not refresh:
+        with _tailscale_cache_lock:
+            if _tailscale_cache is not None:
+                cached_at, cached_peers = _tailscale_cache
+                if now - cached_at < TAILSCALE_CACHE_TTL_SECONDS:
+                    return _filter_tailscale_peers(cached_peers, online_only), None
+
     try:
         proc = subprocess.run(
             ["tailscale", "status", "--json"],
@@ -174,9 +299,6 @@ def _query_tailscale_peers(online_only: bool = False) -> tuple[list[dict], str |
     peer_map = payload.get("Peer") or {}
     peers: list[dict] = []
     for info in peer_map.values():
-        online = bool(info.get("Online", False))
-        if online_only and not online:
-            continue
         dns_name = str(info.get("DNSName") or "").rstrip(".")
         peers.append(
             {
@@ -184,12 +306,14 @@ def _query_tailscale_peers(online_only: bool = False) -> tuple[list[dict], str |
                 "dns_name": dns_name,
                 "tailscale_ips": list(info.get("TailscaleIPs") or []),
                 "os": str(info.get("OS") or ""),
-                "online": online,
+                "online": bool(info.get("Online", False)),
                 "active": bool(info.get("Active", False)),
             }
         )
     peers.sort(key=lambda item: (item["dns_name"] or item["hostname"]).lower())
-    return peers, None
+    with _tailscale_cache_lock:
+        _tailscale_cache = (time.monotonic(), peers)
+    return _filter_tailscale_peers(peers, online_only), None
 
 
 def _restrict_file_permissions(path: Path) -> None:
@@ -271,8 +395,8 @@ class SQLitePinOAuthProvider(InMemoryOAuthProvider):
         self._load_state()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn = sqlite3.connect(self.db_path, timeout=SQLITE_TIMEOUT_SECONDS)
+        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
         return conn
 
     def _chmod_db(self) -> None:
@@ -282,6 +406,7 @@ class SQLitePinOAuthProvider(InMemoryOAuthProvider):
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS clients (
@@ -639,32 +764,21 @@ def run_termux_command(command: str, timeout: int = 30, cwd: str | None = None) 
 
     started = time.monotonic()
     try:
-        proc = subprocess.run(
+        exit_code, stdout, stderr, timed_out, truncated = _run_with_process_group(
             command,
             shell=True,
             cwd=resolved_cwd,
-            capture_output=True,
-            text=True,
             timeout=timeout,
         )
-        stdout, stderr, truncated = _bound_output(proc.stdout, proc.stderr)
         result = {
-            "exit_code": proc.returncode,
+            "exit_code": exit_code,
             "stdout": stdout,
             "stderr": stderr,
-            "timed_out": False,
+            "timed_out": timed_out,
             "truncated": truncated,
         }
-    except subprocess.TimeoutExpired as exc:
-        stdout, stderr, truncated = _bound_output(exc.stdout, exc.stderr)
-        result = {
-            "exit_code": None,
-            "stdout": stdout,
-            "stderr": stderr,
-            "timed_out": True,
-            "truncated": truncated,
-            "error": f"Command timed out after {timeout}s.",
-        }
+        if timed_out:
+            result["error"] = f"Command timed out after {timeout}s."
     except OSError as exc:
         result = {
             "exit_code": None,
@@ -688,7 +802,13 @@ def run_termux_command(command: str, timeout: int = 30, cwd: str | None = None) 
 
 
 @mcp.tool()
-def run_tailnet_ssh(host: str, command: str, user: str = "", timeout: int = 45) -> dict:
+def run_tailnet_ssh(
+    host: str,
+    command: str,
+    user: str = "",
+    timeout: int = 45,
+    cwd: str | None = None,
+) -> dict:
     """
     Execute a command on another machine on the Tailscale network via SSH.
     Args:
@@ -696,6 +816,7 @@ def run_tailnet_ssh(host: str, command: str, user: str = "", timeout: int = 45) 
         command: Shell command to execute on the remote host
         user: Optional SSH username (defaults to local SSH config if empty)
         timeout: Maximum execution time in seconds (1-300)
+        cwd: Optional remote working directory (supports leading '~/' expansion)
     """
     timeout_err = _validate_timeout(timeout)
     if timeout_err:
@@ -721,44 +842,42 @@ def run_tailnet_ssh(host: str, command: str, user: str = "", timeout: int = 45) 
             "error": ssh_err,
         }
 
+    remote_command, cwd_err = _build_remote_command(command, cwd)
+    if cwd_err or remote_command is None:
+        return {
+            "target": f"{user}@{host}" if user else host,
+            "exit_code": None,
+            "stdout": "",
+            "stderr": "",
+            "timed_out": False,
+            "truncated": False,
+            "error": cwd_err or "Invalid cwd.",
+        }
+
     target = f"{user}@{host}" if user else host
-    ssh_cmd = [
-        "ssh",
-        "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=10",
-        "-o", "StrictHostKeyChecking=accept-new",
-        "--",
-        target,
-        command,
-    ]
+    if SSH_MULTIPLEX_ENABLED:
+        try:
+            (Path.home() / ".ssh").mkdir(mode=0o700, exist_ok=True)
+        except OSError:
+            pass
+    ssh_cmd = _build_ssh_cmd(target, remote_command)
     started = time.monotonic()
     try:
-        proc = subprocess.run(
+        exit_code, stdout, stderr, timed_out, truncated = _run_with_process_group(
             ssh_cmd,
-            capture_output=True,
-            text=True,
+            shell=False,
             timeout=timeout,
         )
-        stdout, stderr, truncated = _bound_output(proc.stdout, proc.stderr)
         result = {
             "target": target,
-            "exit_code": proc.returncode,
+            "exit_code": exit_code,
             "stdout": stdout,
             "stderr": stderr,
-            "timed_out": False,
+            "timed_out": timed_out,
             "truncated": truncated,
         }
-    except subprocess.TimeoutExpired as exc:
-        stdout, stderr, truncated = _bound_output(exc.stdout, exc.stderr)
-        result = {
-            "target": target,
-            "exit_code": None,
-            "stdout": stdout,
-            "stderr": stderr,
-            "timed_out": True,
-            "truncated": truncated,
-            "error": f"SSH command timed out after {timeout}s.",
-        }
+        if timed_out:
+            result["error"] = f"SSH command timed out after {timeout}s."
     except OSError as exc:
         result = {
             "target": target,
@@ -772,8 +891,9 @@ def run_tailnet_ssh(host: str, command: str, user: str = "", timeout: int = 45) 
 
     duration_ms = int((time.monotonic() - started) * 1000)
     logger.info(
-        "tool=run_tailnet_ssh target=%s exit_code=%s timed_out=%s duration_ms=%d cmd=%r",
+        "tool=run_tailnet_ssh target=%s cwd=%s exit_code=%s timed_out=%s duration_ms=%d cmd=%r",
         target,
+        cwd or ".",
         result["exit_code"],
         result["timed_out"],
         duration_ms,
@@ -783,18 +903,20 @@ def run_tailnet_ssh(host: str, command: str, user: str = "", timeout: int = 45) 
 
 
 @mcp.tool()
-def list_tailnet_hosts(online_only: bool = False) -> dict:
+def list_tailnet_hosts(online_only: bool = False, refresh: bool = False) -> dict:
     """
     List known SSH host aliases from ~/.ssh/config and peers from Tailscale status.
     Args:
         online_only: When True, return only Tailscale peers currently marked online
+        refresh: When True, bypass the short-lived Tailscale status cache
     """
     ssh_hosts = _parse_ssh_config_hosts()
-    peers, ts_warning = _query_tailscale_peers(online_only=online_only)
+    peers, ts_warning = _query_tailscale_peers(online_only=online_only, refresh=refresh)
     warnings = [ts_warning] if ts_warning else []
     logger.info(
-        "tool=list_tailnet_hosts online_only=%s ssh_hosts=%d tailscale_peers=%d warnings=%d",
+        "tool=list_tailnet_hosts online_only=%s refresh=%s ssh_hosts=%d tailscale_peers=%d warnings=%d",
         online_only,
+        refresh,
         len(ssh_hosts),
         len(peers),
         len(warnings),
@@ -808,4 +930,9 @@ def list_tailnet_hosts(online_only: bool = False) -> dict:
 
 if __name__ == "__main__":
     validate_runtime_config()
-    mcp.run(transport="streamable-http", host="127.0.0.1", port=8765)
+    mcp.run(
+        transport="streamable-http",
+        host="127.0.0.1",
+        port=8765,
+        stateless_http=STATELESS_HTTP,
+    )

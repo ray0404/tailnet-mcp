@@ -125,6 +125,11 @@ class SQLiteOAuthProviderTests(unittest.TestCase):
         mode = stat.S_IMODE(self.db_path.stat().st_mode)
         self.assertEqual(mode, 0o600)
 
+    def test_sqlite_busy_timeout_configured(self) -> None:
+        with self.provider._connect() as conn:
+            busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.assertEqual(busy_timeout, server.SQLITE_BUSY_TIMEOUT_MS)
+
     def test_migrates_legacy_access_tokens_table(self) -> None:
         legacy_db = Path(self.tmp.name) / "legacy.db"
         with sqlite3.connect(legacy_db) as conn:
@@ -368,13 +373,35 @@ class ToolTests(unittest.TestCase):
         self.assertTrue(res["stdout"].rstrip().endswith("ENDMARK"))
 
     def test_run_termux_command_handles_timeout_expired_bytes(self) -> None:
-        exc = subprocess.TimeoutExpired(cmd="sleep 5", timeout=1, output=b"partial-out", stderr=b"partial-err")
-        with mock.patch("server.subprocess.run", side_effect=exc):
-            res = server.run_termux_command("sleep 5", timeout=1)
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 424242
+        fake_proc.communicate.side_effect = [
+            subprocess.TimeoutExpired(cmd="sleep 5", timeout=1),
+            (b"partial-out", b"partial-err"),
+        ]
+        with mock.patch("server.subprocess.Popen", return_value=fake_proc) as mocked_popen:
+            with mock.patch("server.os.killpg") as mocked_killpg:
+                res = server.run_termux_command("sleep 5", timeout=1)
+        self.assertTrue(mocked_popen.call_args.kwargs["start_new_session"])
+        mocked_killpg.assert_called_once_with(424242, server.signal.SIGKILL)
         self.assertIsNone(res["exit_code"])
         self.assertTrue(res["timed_out"])
         self.assertEqual(res["stdout"], "partial-out")
         self.assertEqual(res["stderr"], "partial-err")
+        self.assertIn("timed out", res["error"])
+
+    def test_run_termux_command_kills_grandchild_on_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            cmd = f"sleep 30 & echo $! > {pid_file}; wait"
+            res = server.run_termux_command(cmd, timeout=1)
+            self.assertTrue(res["timed_out"])
+            self.assertIsNone(res["exit_code"])
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            # Give the kernel a moment to finish tearing down the killed process group
+            time.sleep(0.1)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
 
     def test_run_tailnet_ssh_rejects_injection_and_uses_separator(self) -> None:
         bad_host = server.run_tailnet_ssh("-oProxyCommand=id", "whoami")
@@ -385,24 +412,53 @@ class ToolTests(unittest.TestCase):
         self.assertIsNone(bad_user["exit_code"])
         self.assertIn("Invalid SSH user", bad_user["error"])
 
-        fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="ok\n", stderr="")
-        with mock.patch("server.subprocess.run", return_value=fake_proc) as mocked:
+        bad_cwd = server.run_tailnet_ssh("raspi1.ts.net", "ls", cwd="/tmp\nbad")
+        self.assertIsNone(bad_cwd["exit_code"])
+        self.assertIn("Invalid cwd", bad_cwd["error"])
+
+        fake_proc = mock.MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate.return_value = ("ok\n", "")
+        with mock.patch("server.subprocess.Popen", return_value=fake_proc) as mocked:
             res = server.run_tailnet_ssh("raspi1.ts.net", "uptime", user="pi")
         self.assertEqual(res["exit_code"], 0)
         self.assertEqual(res["target"], "pi@raspi1.ts.net")
+        self.assertTrue(mocked.call_args.kwargs["start_new_session"])
         argv = mocked.call_args[0][0]
+        self.assertIn("ControlMaster=auto", argv)
+        self.assertIn(f"ControlPersist={server.SSH_CONTROL_PERSIST_SECONDS}", argv)
+        self.assertIn(f"ControlPath={server.SSH_CONTROL_PATH}", argv)
+        self.assertIn("ServerAliveInterval=15", argv)
         sep_idx = argv.index("--")
         self.assertEqual(argv[sep_idx + 1], "pi@raspi1.ts.net")
         self.assertEqual(argv[sep_idx + 2], "uptime")
 
+    def test_ssh_multiplex_toggle_and_remote_cwd(self) -> None:
+        with mock.patch.object(server, "SSH_MULTIPLEX_ENABLED", False):
+            argv = server._build_ssh_cmd("raspi1.ts.net", "id")
+        self.assertNotIn("ControlMaster=auto", argv)
+
+        cmd_literal, err = server._build_remote_command("ls # comment", "/opt/my app")
+        self.assertIsNone(err)
+        self.assertEqual(cmd_literal, "cd -- '/opt/my app' && {\nls # comment\n}")
+
+        cmd_home, err = server._build_remote_command("pwd", "~")
+        self.assertIsNone(err)
+        self.assertEqual(cmd_home, "cd -- ~ && {\npwd\n}")
+
+        cmd_sub, err = server._build_remote_command("pwd", "~/my dir")
+        self.assertIsNone(err)
+        self.assertEqual(cmd_sub, "cd -- ~/'my dir' && {\npwd\n}")
+
     def test_run_tailnet_ssh_handles_oserror(self) -> None:
-        with mock.patch("server.subprocess.run", side_effect=OSError("ssh missing")):
+        with mock.patch("server.subprocess.Popen", side_effect=OSError("ssh missing")):
             res = server.run_tailnet_ssh("raspi1.ts.net", "uptime")
         self.assertIsNone(res["exit_code"])
         self.assertFalse(res["timed_out"])
         self.assertIn("ssh missing", res["error"])
 
-    def test_list_tailnet_hosts_parses_ssh_and_tailscale(self) -> None:
+    def test_list_tailnet_hosts_parses_ssh_and_tailscale_with_cache(self) -> None:
+        server._clear_tailscale_cache()
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "config"
             cfg.write_text(
@@ -448,9 +504,12 @@ class ToolTests(unittest.TestCase):
             stderr="",
         )
         with mock.patch("server._parse_ssh_config_hosts", return_value=["raspi1"]):
-            with mock.patch("server.subprocess.run", return_value=fake_ts):
+            with mock.patch("server.subprocess.run", return_value=fake_ts) as mocked_run:
                 all_res = server.list_tailnet_hosts(online_only=False)
                 online_res = server.list_tailnet_hosts(online_only=True)
+                self.assertEqual(mocked_run.call_count, 1)
+                server.list_tailnet_hosts(online_only=True, refresh=True)
+                self.assertEqual(mocked_run.call_count, 2)
         self.assertEqual(all_res["ssh_config_hosts"], ["raspi1"])
         self.assertEqual(len(all_res["tailscale_peers"]), 2)
         self.assertEqual(all_res["tailscale_peers"][0]["dns_name"], "box-offline.example.ts.net")
@@ -459,6 +518,7 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(online_res["warnings"], [])
 
     def test_list_tailnet_hosts_graceful_without_tailscale_cli(self) -> None:
+        server._clear_tailscale_cache()
         with mock.patch("server._parse_ssh_config_hosts", return_value=[]):
             with mock.patch("server.subprocess.run", side_effect=FileNotFoundError("not found")):
                 res = server.list_tailnet_hosts()

@@ -213,8 +213,9 @@ Execute a non-interactive SSH command on another machine in the Tailscale networ
 | `command` | `str` | *(required)* | Shell command to execute on the remote host |
 | `user` | `str` | `""` | Optional SSH username; falls back to `~/.ssh/config` / local user if empty |
 | `timeout` | `int` | `45` | Maximum execution time in seconds (`1`–`300`) |
+| `cwd` | `str \| None` | `None` | Optional remote working directory (supports leading `~/`) |
 
-**SSH Flags Applied:** `-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new --`
+**SSH Flags Applied:** `-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ControlMaster=auto -o ControlPersist=120 -o ControlPath=%d/.ssh/cm-%C --` *(multiplexing enabled by default for fast back-to-back SSH calls; uses `%C` to stay within Termux's 108-byte Unix socket path limit)*
 
 **Returns:**
 
@@ -236,6 +237,7 @@ List configured SSH host aliases from `~/.ssh/config` (ignoring wildcards/negati
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `online_only` | `bool` | `false` | When `true`, return only Tailscale peers currently marked online |
+| `refresh` | `bool` | `false` | When `true`, bypass the 15-second Tailscale status cache |
 
 **Returns:**
 
@@ -273,6 +275,10 @@ List configured SSH host aliases from `~/.ssh/config` (ignoring wildcards/negati
 | :--- | :--- | :--- |
 | `MCP_OAUTH_DB` | Path to the SQLite OAuth state database file | `~/tailnet-mcp/oauth_state.db` |
 | `MCP_LOG_LEVEL` | Logging level for audit and auth events | `INFO` |
+| `MCP_SSH_MULTIPLEX` | Enable OpenSSH `ControlMaster` connection reuse for `run_tailnet_ssh` (`0`/`false` to disable) | `1` |
+| `MCP_SSH_CONTROL_PERSIST` | Seconds to keep idle SSH master sockets alive | `120` |
+| `MCP_SSH_CONTROL_PATH` | OpenSSH `ControlPath` template (defaults to `%d/.ssh/cm-%C` for Termux path-length safety) | `%d/.ssh/cm-%C` |
+| `MCP_STATELESS_HTTP` | Run FastMCP Streamable HTTP in stateless mode (`1`/`true` to enable; resilient to mid-sequence restarts) | `0` |
 | `FASTMCP_HTTP_ALLOWED_HOSTS` | JSON array of allowed `Host` headers for FastMCP DNS-rebinding protection | Set in `start.sh` (`["termux.dab-ilish.ts.net", "127.0.0.1", "localhost"]`) |
 
 ---
