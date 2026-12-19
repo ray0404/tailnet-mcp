@@ -258,6 +258,47 @@ List configured SSH host aliases from `~/.ssh/config` (ignoring wildcards/negati
 }
 ```
 
+### `read_file`
+
+Safely read a local or remote file slice using byte-range paging (`utf-8` or `base64`, max `65536` bytes per call).
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `path` | `str` | *(required)* | Local or remote file path (supports leading `~/`) |
+| `host` | `str` | `""` | Optional SSH host (empty reads locally in Termux) |
+| `user` | `str` | `""` | Optional SSH username |
+| `offset` | `int` | `0` | Byte offset (`>= 0`) |
+| `limit` | `int` | `8000` | Max bytes to read (`1`–`65536`) |
+| `encoding` | `str` | `"utf-8"` | `"utf-8"` or `"base64"` |
+
+### `write_file`
+
+Atomically write a local or remote file (max `1 MiB`) via temp file + rename, preserving existing file modes and optionally verifying SHA-256 before replacing. Remote writes stream raw bytes over SSH stdin.
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `path` | `str` | *(required)* | Destination path (supports leading `~/`) |
+| `content` | `str` | *(required)* | UTF-8 text or base64-encoded bytes |
+| `host` | `str` | `""` | Optional SSH host (empty writes locally in Termux) |
+| `user` | `str` | `""` | Optional SSH username |
+| `encoding` | `str` | `"utf-8"` | `"utf-8"` or `"base64"` |
+| `create_dirs` | `bool` | `false` | Create missing parent directories when `true` |
+| `verify_sha256` | `bool` | `true` | Verify SHA-256 digest before atomic replace |
+
+### `tailnet_copy`
+
+Copy files between Termux and a Tailnet host—or relay directly between two Tailnet hosts (`scp -3`)—with SSH multiplexing and `--` separator protection.
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `src` | `str` | *(required)* | Local path or `host:path` / `user@host:path` |
+| `dst` | `str` | *(required)* | Local path or `host:path` / `user@host:path` |
+| `timeout` | `int` | `120` | Max copy duration in seconds (`1`–`300`) |
+
+### Admin Control Plane (`GET`/`POST /admin`)
+
+PIN-gated Starlette dashboard (same `MCP_ADMIN_PIN`, rate limiter, and security headers as `/consent`) using short-lived in-memory CSRF session tokens (`5m` TTL) to view registered OAuth clients, revoke active access/refresh tokens by SHA-256 prefix (raw tokens are never rendered in HTML), revoke clients, and inspect the latest 50 rows of the SQLite `audit_log` table.
+
 ---
 
 ## Environment Variables
@@ -279,6 +320,7 @@ List configured SSH host aliases from `~/.ssh/config` (ignoring wildcards/negati
 | `MCP_SSH_CONTROL_PERSIST` | Seconds to keep idle SSH master sockets alive | `120` |
 | `MCP_SSH_CONTROL_PATH` | OpenSSH `ControlPath` template (defaults to `%d/.ssh/cm-%C` for Termux path-length safety) | `%d/.ssh/cm-%C` |
 | `MCP_STATELESS_HTTP` | Run FastMCP Streamable HTTP in stateless mode (`1`/`true` to enable; resilient to mid-sequence restarts) | `0` |
+| `MCP_BLOCK_DESTRUCTIVE` | Enable destructive-command policy guard on shell/SSH tools (override per-call with `confirm=True`) | `0` |
 | `FASTMCP_HTTP_ALLOWED_HOSTS` | JSON array of allowed `Host` headers for FastMCP DNS-rebinding protection | Set in `start.sh` (`["termux.dab-ilish.ts.net", "127.0.0.1", "localhost"]`) |
 
 ---

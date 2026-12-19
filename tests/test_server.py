@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import sqlite3
@@ -126,9 +128,74 @@ class SQLiteOAuthProviderTests(unittest.TestCase):
         self.assertEqual(mode, 0o600)
 
     def test_sqlite_busy_timeout_configured(self) -> None:
-        with self.provider._connect() as conn:
+        with self.provider._open_db() as conn:
             busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
         self.assertEqual(busy_timeout, server.SQLITE_BUSY_TIMEOUT_MS)
+
+    def test_backwards_compat_existing_tokens_survive_v03_migration(self) -> None:
+        legacy_db = Path(self.tmp.name) / "existing_client.db"
+        client = _sample_client(client_id="legacy-client", name="Existing Gemini Client")
+        future = int(time.time()) + 3600
+        conn = sqlite3.connect(legacy_db)
+        try:
+            with conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE clients (client_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                    CREATE TABLE access_tokens (
+                        token TEXT PRIMARY KEY,
+                        client_id TEXT NOT NULL,
+                        scopes TEXT NOT NULL,
+                        expires_at INTEGER,
+                        resource TEXT
+                    );
+                    CREATE TABLE refresh_tokens (
+                        token TEXT PRIMARY KEY,
+                        client_id TEXT NOT NULL,
+                        scopes TEXT NOT NULL,
+                        expires_at INTEGER
+                    );
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO clients (client_id, data) VALUES (?, ?)",
+                    (client.client_id, client.model_dump_json()),
+                )
+                conn.execute(
+                    "INSERT INTO access_tokens (token, client_id, scopes, expires_at, resource) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    ("existing-at-token", client.client_id, '["mcp"]', future, None),
+                )
+                conn.execute(
+                    "INSERT INTO refresh_tokens (token, client_id, scopes, expires_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    ("existing-rt-token", client.client_id, '["mcp"]', None),
+                )
+        finally:
+            conn.close()
+
+        upgraded = server.SQLitePinOAuthProvider(
+            db_path=legacy_db,
+            base_url="https://example.ts.net",
+            client_registration_options=ClientRegistrationOptions(enabled=True),
+        )
+        async def verify() -> None:
+            loaded_client = await upgraded.get_client(client.client_id)
+            loaded_at = await upgraded.load_access_token("existing-at-token")
+            loaded_rt = await upgraded.load_refresh_token(client, "existing-rt-token")
+            self.assertIsNotNone(loaded_client)
+            self.assertIsNotNone(loaded_at)
+            self.assertIsNotNone(loaded_rt)
+            self.assertEqual(loaded_at.client_id, client.client_id)
+            self.assertEqual(loaded_rt.client_id, client.client_id)
+        asyncio.run(verify())
+
+        upgraded.record_audit(
+            tool="run_termux_command", target=".", command="echo ok", exit_code=0, duration_ms=5
+        )
+        logs = upgraded.list_audit_logs(limit=5)
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]["tool"], "run_termux_command")
 
     def test_migrates_legacy_access_tokens_table(self) -> None:
         legacy_db = Path(self.tmp.name) / "legacy.db"
@@ -276,6 +343,81 @@ class RouteTests(unittest.TestCase):
         resp = asyncio.run(server.healthz(_make_request("GET", "/healthz")))
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(json.loads(resp.body), {"status": "ok"})
+
+    def test_admin_login_dashboard_revoke_and_logout(self) -> None:
+        async def scenario() -> None:
+            client = _sample_client(client_id="adm-c1", name="<b>AdminTest</b>")
+            await self.test_auth.register_client(client)
+            redirect_url = await self.test_auth.complete_authorization(client, _sample_params())
+            code_val = parse_qs(urlparse(redirect_url).query)["code"][0]
+            auth_code = await self.test_auth.load_authorization_code(client, code_val)
+            tokens = await self.test_auth.exchange_authorization_code(client, auth_code)
+            self.test_auth.record_audit(
+                tool="run_termux_command", target=".", command="uname -a", exit_code=0, duration_ms=3
+            )
+
+            # GET /admin leaks no client/token info
+            get_resp = await server.admin_page(_make_request("GET", "/admin"))
+            self.assertEqual(get_resp.status_code, 200)
+            self.assertNotIn("adm-c1", get_resp.body.decode("utf-8"))
+            self.assertEqual(get_resp.headers.get("x-frame-options"), "DENY")
+
+            # Bad PIN -> 403
+            bad_resp = await server.admin_page(
+                _make_request("POST", "/admin", form_body="pin=wrong-pin", client_ip="198.51.100.42")
+            )
+            self.assertEqual(bad_resp.status_code, 403)
+
+            # Valid PIN -> dashboard with escaped name, no raw bearer token, audit entry visible
+            ok_resp = await server.admin_page(
+                _make_request("POST", "/admin", form_body="pin=correct-horse-battery-staple")
+            )
+            body = ok_resp.body.decode("utf-8")
+            self.assertEqual(ok_resp.status_code, 200)
+            self.assertIn("&lt;b&gt;AdminTest&lt;/b&gt;", body)
+            self.assertIn("uname -a", body)
+            self.assertNotIn(tokens.access_token, body)
+            self.assertNotIn(tokens.refresh_token, body)
+            at_ref = server._token_ref(tokens.access_token)
+            self.assertIn(at_ref, body)
+
+            # Extract session token from hidden input
+            import re
+            m = re.search(r'name="session" value="([^"]+)"', body)
+            self.assertIsNotNone(m)
+            session_tok = m.group(1)
+
+            # Revoke access token by ref (also revokes paired refresh token)
+            rev_resp = await server.admin_page(
+                _make_request(
+                    "POST",
+                    "/admin",
+                    form_body=f"session={session_tok}&action=revoke_access&token_ref={at_ref}",
+                )
+            )
+            self.assertEqual(rev_resp.status_code, 200)
+            self.assertNotIn(tokens.access_token, self.test_auth.access_tokens)
+            self.assertNotIn(tokens.refresh_token, self.test_auth.refresh_tokens)
+
+            # Revoke client
+            rc_resp = await server.admin_page(
+                _make_request(
+                    "POST",
+                    "/admin",
+                    form_body=f"session={session_tok}&action=revoke_client&client_id=adm-c1",
+                )
+            )
+            self.assertEqual(rc_resp.status_code, 200)
+            self.assertNotIn("adm-c1", self.test_auth.clients)
+
+            # Logout invalidates session
+            out_resp = await server.admin_page(
+                _make_request("POST", "/admin", form_body=f"session={session_tok}&action=logout")
+            )
+            self.assertEqual(out_resp.status_code, 200)
+            self.assertFalse(self.test_auth.validate_admin_session(session_tok))
+
+        asyncio.run(scenario())
 
     def test_consent_get_escapes_html_and_sets_headers(self) -> None:
         async def scenario() -> None:
@@ -524,6 +666,119 @@ class ToolTests(unittest.TestCase):
                 res = server.list_tailnet_hosts()
         self.assertEqual(res["tailscale_peers"], [])
         self.assertEqual(len(res["warnings"]), 1)
+
+    def test_destructive_command_guard_opt_in_and_confirm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            test_auth = server.SQLitePinOAuthProvider(
+                db_path=Path(tmp) / "guard.db",
+                base_url="https://example.ts.net",
+                client_registration_options=ClientRegistrationOptions(enabled=True),
+            )
+            with mock.patch.object(server, "auth", test_auth):
+                with mock.patch.object(server, "BLOCK_DESTRUCTIVE", True):
+                    blocked = server.run_termux_command("rm -rf /")
+                    self.assertTrue(blocked.get("blocked"))
+                    self.assertIsNone(blocked["exit_code"])
+                    blocked_ssh = server.run_tailnet_ssh("raspi1.ts.net", "sudo reboot")
+                    self.assertTrue(blocked_ssh.get("blocked"))
+                    logs = test_auth.list_audit_logs(limit=10)
+                    self.assertEqual(sum(1 for e in logs if e["blocked"]), 2)
+
+                    # confirm=True overrides guard (mock execution so nothing runs!)
+                    with mock.patch("server._run_with_process_group", return_value=(0, "ok", "", False, False)):
+                        allowed = server.run_tailnet_ssh("raspi1.ts.net", "sudo reboot", confirm=True)
+                    self.assertEqual(allowed["exit_code"], 0)
+
+    def test_read_and_write_file_local(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nested" / "sample.txt"
+            payload = "hello world\nline two\n"
+            w = server.write_file(str(path), payload, create_dirs=True)
+            self.assertEqual(w["bytes_written"], len(payload.encode("utf-8")))
+            self.assertTrue(w["verified"])
+            self.assertEqual(w["sha256"], hashlib.sha256(payload.encode("utf-8")).hexdigest())
+
+            # Preserve existing file mode on overwrite
+            os.chmod(path, 0o640)
+            w2 = server.write_file(str(path), "updated!")
+            self.assertTrue(w2["verified"])
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+
+            # Paged read
+            r1 = server.read_file(str(path), offset=0, limit=5)
+            self.assertEqual(r1["content"], "updat")
+            self.assertFalse(r1["eof"])
+            self.assertTrue(r1["truncated"])
+            r2 = server.read_file(str(path), offset=5, limit=10)
+            self.assertEqual(r2["content"], "ed!")
+            self.assertTrue(r2["eof"])
+
+            # Binary base64 round-trip
+            bin_path = Path(tmp) / "data.bin"
+            raw = b"\x00\x01\xfe\xff"
+            b64 = base64.b64encode(raw).decode("ascii")
+            wb = server.write_file(str(bin_path), b64, encoding="base64")
+            self.assertTrue(wb["verified"])
+            rb = server.read_file(str(bin_path), encoding="base64")
+            self.assertEqual(base64.b64decode(rb["content"]), raw)
+
+    def test_read_and_write_file_remote_mocked(self) -> None:
+        with mock.patch(
+            "server._run_with_process_group",
+            return_value=(0, b"abcde", b"10\n", False, False),
+        ) as mocked_exec:
+            r = server.read_file("~/app/file.txt", host="raspi1.ts.net", offset=0, limit=5)
+        self.assertEqual(r["content"], "abcde")
+        self.assertEqual(r["total_size"], 10)
+        self.assertFalse(r["eof"])
+        self.assertTrue(mocked_exec.call_args.kwargs["binary"])
+
+        with mock.patch(
+            "server._run_with_process_group",
+            return_value=(0, b"", b"", False, False),
+        ) as mocked_exec:
+            w = server.write_file("~/app/file.txt", "hello", host="raspi1.ts.net")
+        self.assertTrue(w["verified"])
+        self.assertEqual(mocked_exec.call_args.kwargs["input_data"], b"hello")
+
+    def test_tailnet_copy_local_and_relay_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "a.txt"
+            dst = Path(tmp) / "b.txt"
+            src.write_text("copy me", encoding="utf-8")
+            res = server.tailnet_copy(str(src), str(dst))
+            self.assertEqual(res["exit_code"], 0)
+            self.assertFalse(res["relay"])
+            self.assertEqual(dst.read_text(encoding="utf-8"), "copy me")
+
+        bad = server.tailnet_copy("-oProxyCommand=id", "/tmp/x")
+        self.assertIsNone(bad["exit_code"])
+        self.assertIn("Invalid src", bad["error"])
+
+        with mock.patch(
+            "server._run_with_process_group", return_value=(0, "", "", False, False)
+        ) as mocked:
+            relay_res = server.tailnet_copy("hostA.ts.net:/a", "hostB.ts.net:/b")
+        self.assertTrue(relay_res["relay"])
+        argv = mocked.call_args[0][0]
+        self.assertIn("-3", argv)
+        self.assertIn("--", argv)
+
+    def test_tools_expose_output_schemas(self) -> None:
+        async def check() -> None:
+            tools = await server.mcp.list_tools()
+            by_name = {t.name: t for t in tools}
+            for name in (
+                "run_termux_command",
+                "run_tailnet_ssh",
+                "list_tailnet_hosts",
+                "read_file",
+                "write_file",
+                "tailnet_copy",
+            ):
+                self.assertIn(name, by_name)
+                self.assertIsNotNone(by_name[name].output_schema, f"{name} missing output_schema")
+        asyncio.run(check())
 
 
 if __name__ == "__main__":

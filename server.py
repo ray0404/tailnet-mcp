@@ -1,3 +1,6 @@
+import base64
+import contextlib
+import hashlib
 import html
 import json
 import logging
@@ -5,16 +8,20 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Iterator, NotRequired, TypedDict
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
+from fastmcp.server.dependencies import get_access_token
 from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
@@ -59,11 +66,115 @@ STATELESS_HTTP = os.environ.get("MCP_STATELESS_HTTP", "0").strip().lower() in {
     "yes",
     "on",
 }
+BLOCK_DESTRUCTIVE = os.environ.get("MCP_BLOCK_DESTRUCTIVE", "0").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+AUDIT_LOG_MAX_ROWS = 1000
+ADMIN_SESSION_TTL_SECONDS = 300
+MAX_ADMIN_SESSIONS = 16
+MAX_FILE_READ_BYTES = 65536
+MAX_FILE_WRITE_BYTES = 1_048_576
 
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9:][A-Za-z0-9._:%\[\]-]*$")
 _SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+_DESTRUCTIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "recursive force delete targeting root or home",
+        re.compile(
+            r"\brm\s+(?:-[A-Za-z]*[rR][A-Za-z]*f|-[A-Za-z]*f[A-Za-z]*[rR]|"
+            r"--recursive\s+--force|--force\s+--recursive|-r\s+-f|-f\s+-r)\s+"
+            r"(?:--no-preserve-root\s+)?(?:/\*?|~/?|\$HOME/?)(?:\s|$)"
+        ),
+    ),
+    (
+        "filesystem formatting or partition wipe",
+        re.compile(r"\b(?:mkfs(?:\.[A-Za-z0-9_-]+)?|wipefs|fdisk|parted)\b"),
+    ),
+    (
+        "raw block-device write via dd",
+        re.compile(r"\bdd\b[^\n;|&]*\bof=/dev/"),
+    ),
+    (
+        "system shutdown or reboot",
+        re.compile(r"\b(?:shutdown|reboot|poweroff|halt)\b"),
+    ),
+    (
+        "fork bomb",
+        re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
+    ),
+    (
+        "recursive chmod/chown on root",
+        re.compile(r"\b(?:chmod|chown)\s+-[A-Za-z]*R[A-Za-z]*\s+\S+\s+/(?:\*|\s|$)"),
+    ),
+)
 _tailscale_cache_lock = threading.Lock()
 _tailscale_cache: tuple[float, list[dict]] | None = None
+
+
+class CommandResult(TypedDict):
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool
+    truncated: bool
+    blocked: NotRequired[bool]
+    error: NotRequired[str]
+
+
+class SSHCommandResult(CommandResult):
+    target: str
+
+
+class TailnetPeer(TypedDict):
+    hostname: str
+    dns_name: str
+    tailscale_ips: list[str]
+    os: str
+    online: bool
+    active: bool
+
+
+class TailnetHostsResult(TypedDict):
+    ssh_config_hosts: list[str]
+    tailscale_peers: list[TailnetPeer]
+    warnings: list[str]
+
+
+class FileReadResult(TypedDict):
+    path: str
+    host: str
+    offset: int
+    bytes_read: int
+    total_size: int | None
+    eof: bool
+    truncated: bool
+    encoding: str
+    content: str
+    error: NotRequired[str]
+
+
+class FileWriteResult(TypedDict):
+    path: str
+    host: str
+    bytes_written: int
+    sha256: str
+    verified: bool
+    error: NotRequired[str]
+
+
+class CopyResult(TypedDict):
+    src: str
+    dst: str
+    relay: bool
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool
+    truncated: bool
+    error: NotRequired[str]
 
 logger = logging.getLogger("tailnet_mcp")
 if not logger.handlers:
@@ -122,6 +233,100 @@ def _preview_command(command: str, limit: int = 120) -> str:
     if len(single_line) > limit:
         return single_line[:limit] + "..."
     return single_line
+
+
+def _token_ref(raw_token: str) -> str:
+    """Return a non-secret display/lookup reference for an OAuth token."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()[:16]
+
+
+def _current_client_id() -> str | None:
+    try:
+        tok = get_access_token()
+    except Exception:
+        return None
+    if tok is None:
+        return None
+    return getattr(tok, "client_id", None)
+
+
+def _check_destructive_command(command: str) -> str | None:
+    """Return a reason string if command matches a high-risk destructive pattern."""
+    for reason, pattern in _DESTRUCTIVE_PATTERNS:
+        if pattern.search(command):
+            return reason
+    return None
+
+
+def _validate_file_path(path: str) -> str | None:
+    if not path or not path.strip():
+        return "Invalid path: must be non-empty."
+    if any(ch in path for ch in ("\x00", "\r", "\n")):
+        return "Invalid path: must not contain newlines or null bytes."
+    return None
+
+
+def _remote_path_expr(path: str) -> str:
+    """Build a POSIX-safe path expression supporting leading '~/' expansion."""
+    if path == "~":
+        return "~"
+    if path.startswith("~/"):
+        return f"~/{shlex.quote(path[2:])}"
+    return shlex.quote(path)
+
+
+def _parse_copy_endpoint(spec: str) -> tuple[bool, str, str, str | None]:
+    """
+    Parse a local path or scp remote spec (host:path / user@host:path).
+    Returns (is_remote, host, user, error).
+    """
+    if not spec or not spec.strip():
+        return False, "", "", "Endpoint must be non-empty."
+    if any(ch in spec for ch in ("\x00", "\r", "\n")):
+        return False, "", "", "Endpoint must not contain newlines or null bytes."
+    if spec.startswith("-"):
+        return False, "", "", "Endpoint must not start with '-'."
+    # Treat leading /, ./, ../, ~ as local paths even if they contain ':'.
+    if spec.startswith(("/", "./", "../", "~")):
+        return False, "", "", None
+    if ":" not in spec:
+        return False, "", "", None
+    target_part, remote_path = spec.split(":", 1)
+    if not remote_path:
+        return False, "", "", "Remote endpoint must include a path after ':'."
+    if "@" in target_part:
+        user, host = target_part.split("@", 1)
+        if not user:
+            return False, "", "", "Invalid SSH user in endpoint."
+    else:
+        user, host = "", target_part
+    err = _validate_ssh_inputs(host, user)
+    if err:
+        return False, "", "", err
+    return True, host, user, None
+
+
+def _build_scp_cmd(src: str, dst: str, relay: bool = False) -> list[str]:
+    cmd = [
+        "scp",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=10",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+    ]
+    if SSH_MULTIPLEX_ENABLED:
+        cmd.extend(
+            [
+                "-o", "ControlMaster=auto",
+                "-o", f"ControlPersist={SSH_CONTROL_PERSIST_SECONDS}",
+                "-o", f"ControlPath={SSH_CONTROL_PATH}",
+            ]
+        )
+    if relay:
+        cmd.append("-3")
+    cmd.extend(["--", src, dst])
+    return cmd
 
 
 def _validate_timeout(timeout: int) -> str | None:
@@ -194,19 +399,25 @@ def _run_with_process_group(
     shell: bool,
     cwd: str | None = None,
     timeout: int,
-) -> tuple[int | None, str, str, bool, bool]:
+    input_data: bytes | None = None,
+    binary: bool = False,
+) -> tuple[int | None, str | bytes, str | bytes, bool, bool]:
     """Run a command in its own session and kill the full process group on timeout."""
+    use_binary = binary or input_data is not None
     proc = subprocess.Popen(
         cmd,
         shell=shell,
         cwd=cwd,
+        stdin=subprocess.PIPE if input_data is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        text=not use_binary,
         start_new_session=True,
     )
     try:
-        raw_out, raw_err = proc.communicate(timeout=timeout)
+        raw_out, raw_err = proc.communicate(input=input_data, timeout=timeout)
+        if use_binary:
+            return proc.returncode, raw_out or b"", raw_err or b"", False, False
         stdout, stderr, truncated = _bound_output(raw_out, raw_err)
         return proc.returncode, stdout, stderr, False, truncated
     except subprocess.TimeoutExpired as exc:
@@ -219,6 +430,8 @@ def _run_with_process_group(
                 proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 pass
+        if use_binary:
+            return None, raw_out or b"", raw_err or b"", True, False
         stdout, stderr, truncated = _bound_output(raw_out, raw_err)
         return None, stdout, stderr, True, truncated
 
@@ -390,6 +603,7 @@ class SQLitePinOAuthProvider(InMemoryOAuthProvider):
         self._pending_txns: dict[
             str, tuple[OAuthClientInformationFull, AuthorizationParams, float]
         ] = {}
+        self._admin_sessions: dict[str, float] = {}
         self.rate_limiter = ConsentRateLimiter()
         self._init_db()
         self._load_state()
@@ -399,13 +613,23 @@ class SQLitePinOAuthProvider(InMemoryOAuthProvider):
         conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
         return conn
 
+    @contextlib.contextmanager
+    def _open_db(self) -> Iterator[sqlite3.Connection]:
+        """Open a SQLite connection, manage transaction commit/rollback, and always close."""
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _chmod_db(self) -> None:
         _restrict_file_permissions(self.db_path)
         for suffix in ("-wal", "-shm"):
             _restrict_file_permissions(Path(f"{self.db_path}{suffix}"))
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with self._open_db() as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
@@ -427,6 +651,18 @@ class SQLitePinOAuthProvider(InMemoryOAuthProvider):
                     scopes TEXT NOT NULL,
                     expires_at INTEGER
                 );
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    client_id TEXT,
+                    tool TEXT NOT NULL,
+                    target TEXT,
+                    command TEXT,
+                    exit_code INTEGER,
+                    timed_out INTEGER NOT NULL DEFAULT 0,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    blocked INTEGER NOT NULL DEFAULT 0
+                );
                 """
             )
             # Lightweight migration for pre-v0.2 DBs without access_tokens.refresh_token
@@ -439,7 +675,7 @@ class SQLitePinOAuthProvider(InMemoryOAuthProvider):
 
     def _load_state(self) -> None:
         now = int(time.time())
-        with self._connect() as conn:
+        with self._open_db() as conn:
             # Prune expired tokens on load so stale credentials do not accumulate
             conn.execute(
                 "DELETE FROM access_tokens WHERE expires_at IS NOT NULL AND expires_at <= ?",
@@ -483,7 +719,7 @@ class SQLitePinOAuthProvider(InMemoryOAuthProvider):
 
     def _sync_tokens_to_db(self) -> None:
         """Persist current access and refresh token maps atomically."""
-        with self._connect() as conn:
+        with self._open_db() as conn:
             conn.execute("DELETE FROM access_tokens")
             conn.executemany(
                 "INSERT INTO access_tokens "
@@ -543,7 +779,7 @@ class SQLitePinOAuthProvider(InMemoryOAuthProvider):
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         await super().register_client(client_info)
-        with self._connect() as conn:
+        with self._open_db() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO clients (client_id, data) VALUES (?, ?)",
                 (client_info.client_id, client_info.model_dump_json()),
@@ -578,7 +814,7 @@ class SQLitePinOAuthProvider(InMemoryOAuthProvider):
             paired_refresh = self._access_to_refresh_map.pop(token_obj.token, None)
             if paired_refresh and self._refresh_to_access_map.get(paired_refresh) == token_obj.token:
                 del self._refresh_to_access_map[paired_refresh]
-            with self._connect() as conn:
+            with self._open_db() as conn:
                 conn.execute("DELETE FROM access_tokens WHERE token = ?", (token_obj.token,))
             return None
         return token_obj
@@ -616,6 +852,137 @@ class SQLitePinOAuthProvider(InMemoryOAuthProvider):
         await super().revoke_token(token)
         self._sync_tokens_to_db()
 
+    def record_audit(
+        self,
+        *,
+        tool: str,
+        target: str,
+        command: str,
+        exit_code: int | None,
+        timed_out: bool = False,
+        duration_ms: int = 0,
+        blocked: bool = False,
+        client_id: str | None = None,
+    ) -> None:
+        resolved_client = client_id if client_id is not None else _current_client_id()
+        try:
+            with self._open_db() as conn:
+                conn.execute(
+                    "INSERT INTO audit_log "
+                    "(ts, client_id, tool, target, command, exit_code, timed_out, duration_ms, blocked) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        int(time.time()),
+                        resolved_client,
+                        tool,
+                        target,
+                        _preview_command(command, limit=240),
+                        exit_code,
+                        1 if timed_out else 0,
+                        max(0, int(duration_ms)),
+                        1 if blocked else 0,
+                    ),
+                )
+                conn.execute(
+                    "DELETE FROM audit_log WHERE id NOT IN "
+                    "(SELECT id FROM audit_log ORDER BY id DESC LIMIT ?)",
+                    (AUDIT_LOG_MAX_ROWS,),
+                )
+        except sqlite3.Error as exc:
+            logger.warning("Failed to persist audit entry for %s: %s", tool, exc)
+
+    def list_audit_logs(self, limit: int = 50) -> list[dict]:
+        bounded = max(1, min(int(limit), AUDIT_LOG_MAX_ROWS))
+        with self._open_db() as conn:
+            rows = conn.execute(
+                "SELECT id, ts, client_id, tool, target, command, exit_code, timed_out, duration_ms, blocked "
+                "FROM audit_log ORDER BY id DESC LIMIT ?",
+                (bounded,),
+            ).fetchall()
+        return [
+            {
+                "id": row[0],
+                "ts": row[1],
+                "client_id": row[2],
+                "tool": row[3],
+                "target": row[4],
+                "command": row[5],
+                "exit_code": row[6],
+                "timed_out": bool(row[7]),
+                "duration_ms": row[8],
+                "blocked": bool(row[9]),
+            }
+            for row in rows
+        ]
+
+    def _prune_admin_sessions(self, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        expired = [tok for tok, exp in self._admin_sessions.items() if exp <= ts]
+        for tok in expired:
+            self._admin_sessions.pop(tok, None)
+
+    def create_admin_session(self, now: float | None = None) -> str:
+        ts = time.time() if now is None else now
+        self._prune_admin_sessions(ts)
+        while len(self._admin_sessions) >= MAX_ADMIN_SESSIONS:
+            oldest = next(iter(self._admin_sessions))
+            self._admin_sessions.pop(oldest, None)
+        tok = secrets.token_urlsafe(24)
+        self._admin_sessions[tok] = ts + ADMIN_SESSION_TTL_SECONDS
+        return tok
+
+    def validate_admin_session(self, tok: str, now: float | None = None) -> bool:
+        if not tok:
+            return False
+        ts = time.time() if now is None else now
+        self._prune_admin_sessions(ts)
+        for existing, exp in self._admin_sessions.items():
+            if secrets.compare_digest(existing, tok) and exp > ts:
+                self._admin_sessions[existing] = ts + ADMIN_SESSION_TTL_SECONDS
+                return True
+        return False
+
+    def revoke_admin_session(self, tok: str) -> None:
+        if not tok:
+            return
+        for existing in list(self._admin_sessions):
+            if secrets.compare_digest(existing, tok):
+                self._admin_sessions.pop(existing, None)
+
+    async def revoke_access_by_ref(self, token_ref: str) -> bool:
+        for raw, tok in list(self.access_tokens.items()):
+            if secrets.compare_digest(_token_ref(raw), token_ref):
+                await self.revoke_token(tok)
+                return True
+        return False
+
+    async def revoke_refresh_by_ref(self, token_ref: str) -> bool:
+        for raw, tok in list(self.refresh_tokens.items()):
+            if secrets.compare_digest(_token_ref(raw), token_ref):
+                await self.revoke_token(tok)
+                return True
+        return False
+
+    async def revoke_client(self, client_id: str) -> bool:
+        removed = False
+        for raw, tok in list(self.access_tokens.items()):
+            if tok.client_id == client_id:
+                await super().revoke_token(tok)
+                removed = True
+        for raw, tok in list(self.refresh_tokens.items()):
+            if tok.client_id == client_id:
+                await super().revoke_token(tok)
+                removed = True
+        if client_id in self.clients:
+            del self.clients[client_id]
+            removed = True
+        if removed:
+            self._sync_tokens_to_db()
+            with self._open_db() as conn:
+                conn.execute("DELETE FROM clients WHERE client_id = ?", (client_id,))
+            self._chmod_db()
+        return removed
+
 
 auth = SQLitePinOAuthProvider(
     db_path=DB_PATH,
@@ -634,6 +1001,193 @@ _CONSENT_HEADERS = {
 @mcp.custom_route("/healthz", methods=["GET"])
 async def healthz(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok"})
+
+
+def _render_admin_dashboard(session_token: str, message: str = "") -> str:
+    msg_html = (
+        f'<div style="background:#dcfce7;border:1px solid #86efac;padding:10px;border-radius:6px;margin-bottom:16px;">'
+        f"{html.escape(message, quote=True)}</div>"
+        if message
+        else ""
+    )
+    tok_field = html.escape(session_token, quote=True)
+
+    client_rows = []
+    for cid, client in sorted(auth.clients.items()):
+        name = html.escape(client.client_name or "Unnamed", quote=True)
+        esc_cid = html.escape(cid, quote=True)
+        uris = html.escape(", ".join(str(u) for u in (client.redirect_uris or [])), quote=True)
+        client_rows.append(
+            f"<tr><td>{name}</td><td><code>{esc_cid}</code></td><td><code>{uris}</code></td>"
+            f'<td><form method="post" style="margin:0;">'
+            f'<input type="hidden" name="session" value="{tok_field}">'
+            f'<input type="hidden" name="action" value="revoke_client">'
+            f'<input type="hidden" name="client_id" value="{esc_cid}">'
+            f'<button type="submit">Revoke Client</button></form></td></tr>'
+        )
+    clients_html = "".join(client_rows) or '<tr><td colspan="4"><em>No registered clients</em></td></tr>'
+
+    def _fmt_exp(exp: int | None) -> str:
+        if exp is None:
+            return "never"
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(exp))
+
+    access_rows = []
+    for raw, tok in sorted(auth.access_tokens.items(), key=lambda kv: kv[1].client_id):
+        ref = _token_ref(raw)
+        scopes = html.escape(" ".join(tok.scopes) or "(none)", quote=True)
+        access_rows.append(
+            f"<tr><td><code>{ref}</code></td><td><code>{html.escape(tok.client_id, quote=True)}</code></td>"
+            f"<td><code>{scopes}</code></td><td>{html.escape(_fmt_exp(tok.expires_at), quote=True)}</td>"
+            f'<td><form method="post" style="margin:0;">'
+            f'<input type="hidden" name="session" value="{tok_field}">'
+            f'<input type="hidden" name="action" value="revoke_access">'
+            f'<input type="hidden" name="token_ref" value="{ref}">'
+            f'<button type="submit">Revoke</button></form></td></tr>'
+        )
+    access_html = "".join(access_rows) or '<tr><td colspan="5"><em>No active access tokens</em></td></tr>'
+
+    refresh_rows = []
+    for raw, tok in sorted(auth.refresh_tokens.items(), key=lambda kv: kv[1].client_id):
+        ref = _token_ref(raw)
+        scopes = html.escape(" ".join(tok.scopes) or "(none)", quote=True)
+        refresh_rows.append(
+            f"<tr><td><code>{ref}</code></td><td><code>{html.escape(tok.client_id, quote=True)}</code></td>"
+            f"<td><code>{scopes}</code></td><td>{html.escape(_fmt_exp(tok.expires_at), quote=True)}</td>"
+            f'<td><form method="post" style="margin:0;">'
+            f'<input type="hidden" name="session" value="{tok_field}">'
+            f'<input type="hidden" name="action" value="revoke_refresh">'
+            f'<input type="hidden" name="token_ref" value="{ref}">'
+            f'<button type="submit">Revoke</button></form></td></tr>'
+        )
+    refresh_html = "".join(refresh_rows) or '<tr><td colspan="5"><em>No active refresh tokens</em></td></tr>'
+
+    audit_rows = []
+    for entry in auth.list_audit_logs(limit=50):
+        ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(entry["ts"]))
+        status = "BLOCKED" if entry["blocked"] else ("TIMEOUT" if entry["timed_out"] else str(entry["exit_code"]))
+        audit_rows.append(
+            f"<tr><td><code>{html.escape(ts_str, quote=True)}</code></td>"
+            f"<td><code>{html.escape(entry['tool'], quote=True)}</code></td>"
+            f"<td><code>{html.escape(entry['target'] or '', quote=True)}</code></td>"
+            f"<td><code>{html.escape(status, quote=True)}</code></td>"
+            f"<td>{entry['duration_ms']}ms</td>"
+            f"<td><code>{html.escape(entry['command'] or '', quote=True)}</code></td></tr>"
+        )
+    audit_html = "".join(audit_rows) or '<tr><td colspan="6"><em>No audit entries yet</em></td></tr>'
+
+    return f"""
+    <html><head><style>
+      body {{ font-family: sans-serif; max-width: 1000px; margin: 2rem auto; padding: 0 1rem; }}
+      table {{ border-collapse: collapse; width: 100%; margin-bottom: 1.5rem; font-size: 13px; }}
+      th, td {{ border: 1px solid #d4d4d8; padding: 6px 8px; text-align: left; vertical-align: top; }}
+      th {{ background: #f4f4f5; }}
+      code {{ word-break: break-all; }}
+    </style></head><body>
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h2>Tailnet Control Bridge — Admin</h2>
+        <form method="post" style="margin:0;">
+          <input type="hidden" name="session" value="{tok_field}">
+          <input type="hidden" name="action" value="logout">
+          <button type="submit">Log out</button>
+        </form>
+      </div>
+      {msg_html}
+      <h3>Registered OAuth Clients</h3>
+      <table><thead><tr><th>Name</th><th>Client ID</th><th>Redirect URIs</th><th>Action</th></tr></thead>
+      <tbody>{clients_html}</tbody></table>
+      <h3>Active Access Tokens</h3>
+      <table><thead><tr><th>Token Ref</th><th>Client ID</th><th>Scopes</th><th>Expires</th><th>Action</th></tr></thead>
+      <tbody>{access_html}</tbody></table>
+      <h3>Active Refresh Tokens</h3>
+      <table><thead><tr><th>Token Ref</th><th>Client ID</th><th>Scopes</th><th>Expires</th><th>Action</th></tr></thead>
+      <tbody>{refresh_html}</tbody></table>
+      <h3>Recent Audit Log (last 50)</h3>
+      <table><thead><tr><th>Time (UTC)</th><th>Tool</th><th>Target</th><th>Status</th><th>Dur</th><th>Command / Details</th></tr></thead>
+      <tbody>{audit_html}</tbody></table>
+    </body></html>
+    """
+
+
+@mcp.custom_route("/admin", methods=["GET", "POST"])
+async def admin_page(request: Request):
+    client_ip = request.client.host if request.client else "unknown"
+    if request.method == "POST":
+        if not is_pin_configured(ADMIN_PIN):
+            return HTMLResponse(
+                "<h3>Server PIN is not configured.</h3>",
+                status_code=503,
+                headers=_CONSENT_HEADERS,
+            )
+
+        form = await request.form()
+        session_tok = str(form.get("session") or "")
+        action = str(form.get("action") or "view")
+
+        if session_tok and auth.validate_admin_session(session_tok):
+            if action == "logout":
+                auth.revoke_admin_session(session_tok)
+                return HTMLResponse(
+                    "<h3>Logged out.</h3><p><a href='/admin'>Sign in again</a></p>",
+                    headers=_CONSENT_HEADERS,
+                )
+            message = ""
+            if action == "revoke_access":
+                ref = str(form.get("token_ref") or "")
+                ok = await auth.revoke_access_by_ref(ref)
+                message = f"Revoked access token {ref}." if ok else f"Token {ref} not found."
+            elif action == "revoke_refresh":
+                ref = str(form.get("token_ref") or "")
+                ok = await auth.revoke_refresh_by_ref(ref)
+                message = f"Revoked refresh token {ref}." if ok else f"Token {ref} not found."
+            elif action == "revoke_client":
+                cid = str(form.get("client_id") or "")
+                ok = await auth.revoke_client(cid)
+                message = f"Revoked client {cid}." if ok else f"Client {cid} not found."
+            logger.info("Admin action=%s ip=%s", action, client_ip)
+            return HTMLResponse(
+                _render_admin_dashboard(session_tok, message=message),
+                headers=_CONSENT_HEADERS,
+            )
+
+        if auth.rate_limiter.is_blocked(client_ip):
+            logger.warning("Admin POST rate-limited for ip=%s", client_ip)
+            return HTMLResponse(
+                "<h3>Too many failed attempts. Please wait and try again.</h3>",
+                status_code=429,
+                headers=_CONSENT_HEADERS,
+            )
+
+        submitted_pin = str(form.get("pin") or "")
+        if verify_pin(submitted_pin, ADMIN_PIN):
+            new_session = auth.create_admin_session()
+            logger.info("Admin login succeeded ip=%s", client_ip)
+            return HTMLResponse(
+                _render_admin_dashboard(new_session),
+                headers=_CONSENT_HEADERS,
+            )
+
+        auth.rate_limiter.record_failure(client_ip, f"admin:{client_ip}")
+        logger.warning("Invalid admin PIN attempt ip=%s", client_ip)
+        return HTMLResponse(
+            "<h3>Invalid PIN.</h3><p><a href='/admin'>Try again</a></p>",
+            status_code=403,
+            headers=_CONSENT_HEADERS,
+        )
+
+    return HTMLResponse(
+        """
+        <html><body style="font-family:sans-serif;max-width:400px;margin:4rem auto;line-height:1.45;">
+          <h2>Tailnet Bridge Admin</h2>
+          <form method="post">
+            <label>Enter Termux MCP PIN:</label><br><br>
+            <input type="password" name="pin" autofocus required style="padding:8px;width:100%;"><br><br>
+            <button type="submit" style="padding:10px 16px;">Sign In</button>
+          </form>
+        </body></html>
+        """,
+        headers=_CONSENT_HEADERS,
+    )
 
 
 @mcp.custom_route("/consent", methods=["GET", "POST"])
@@ -735,7 +1289,12 @@ async def consent_page(request: Request):
 
 
 @mcp.tool()
-def run_termux_command(command: str, timeout: int = 30, cwd: str | None = None) -> dict:
+def run_termux_command(
+    command: str,
+    timeout: int = 30,
+    cwd: str | None = None,
+    confirm: bool = False,
+) -> CommandResult:
     """Execute a shell command locally inside Android Termux."""
     timeout_err = _validate_timeout(timeout)
     if timeout_err:
@@ -747,6 +1306,27 @@ def run_termux_command(command: str, timeout: int = 30, cwd: str | None = None) 
             "truncated": False,
             "error": timeout_err,
         }
+
+    if BLOCK_DESTRUCTIVE and not confirm:
+        reason = _check_destructive_command(command)
+        if reason:
+            auth.record_audit(
+                tool="run_termux_command",
+                target=cwd or ".",
+                command=command,
+                exit_code=None,
+                blocked=True,
+            )
+            logger.warning("Blocked destructive local command (%s): %r", reason, _preview_command(command))
+            return {
+                "exit_code": None,
+                "stdout": "",
+                "stderr": "",
+                "timed_out": False,
+                "truncated": False,
+                "blocked": True,
+                "error": f"Blocked by destructive-command policy ({reason}). Re-run with confirm=True if intentional.",
+            }
 
     resolved_cwd: str | None = None
     if cwd:
@@ -770,10 +1350,10 @@ def run_termux_command(command: str, timeout: int = 30, cwd: str | None = None) 
             cwd=resolved_cwd,
             timeout=timeout,
         )
-        result = {
+        result: CommandResult = {
             "exit_code": exit_code,
-            "stdout": stdout,
-            "stderr": stderr,
+            "stdout": str(stdout),
+            "stderr": str(stderr),
             "timed_out": timed_out,
             "truncated": truncated,
         }
@@ -790,6 +1370,14 @@ def run_termux_command(command: str, timeout: int = 30, cwd: str | None = None) 
         }
 
     duration_ms = int((time.monotonic() - started) * 1000)
+    auth.record_audit(
+        tool="run_termux_command",
+        target=resolved_cwd or ".",
+        command=command,
+        exit_code=result["exit_code"],
+        timed_out=result["timed_out"],
+        duration_ms=duration_ms,
+    )
     logger.info(
         "tool=run_termux_command cwd=%s exit_code=%s timed_out=%s duration_ms=%d cmd=%r",
         resolved_cwd or ".",
@@ -808,7 +1396,8 @@ def run_tailnet_ssh(
     user: str = "",
     timeout: int = 45,
     cwd: str | None = None,
-) -> dict:
+    confirm: bool = False,
+) -> SSHCommandResult:
     """
     Execute a command on another machine on the Tailscale network via SSH.
     Args:
@@ -817,6 +1406,7 @@ def run_tailnet_ssh(
         user: Optional SSH username (defaults to local SSH config if empty)
         timeout: Maximum execution time in seconds (1-300)
         cwd: Optional remote working directory (supports leading '~/' expansion)
+        confirm: Set True to override MCP_BLOCK_DESTRUCTIVE guard when enabled
     """
     timeout_err = _validate_timeout(timeout)
     if timeout_err:
@@ -842,10 +1432,38 @@ def run_tailnet_ssh(
             "error": ssh_err,
         }
 
+    target = f"{user}@{host}" if user else host
+    if BLOCK_DESTRUCTIVE and not confirm:
+        reason = _check_destructive_command(command)
+        if reason:
+            auth.record_audit(
+                tool="run_tailnet_ssh",
+                target=target,
+                command=command,
+                exit_code=None,
+                blocked=True,
+            )
+            logger.warning(
+                "Blocked destructive SSH command target=%s (%s): %r",
+                target,
+                reason,
+                _preview_command(command),
+            )
+            return {
+                "target": target,
+                "exit_code": None,
+                "stdout": "",
+                "stderr": "",
+                "timed_out": False,
+                "truncated": False,
+                "blocked": True,
+                "error": f"Blocked by destructive-command policy ({reason}). Re-run with confirm=True if intentional.",
+            }
+
     remote_command, cwd_err = _build_remote_command(command, cwd)
     if cwd_err or remote_command is None:
         return {
-            "target": f"{user}@{host}" if user else host,
+            "target": target,
             "exit_code": None,
             "stdout": "",
             "stderr": "",
@@ -854,7 +1472,6 @@ def run_tailnet_ssh(
             "error": cwd_err or "Invalid cwd.",
         }
 
-    target = f"{user}@{host}" if user else host
     if SSH_MULTIPLEX_ENABLED:
         try:
             (Path.home() / ".ssh").mkdir(mode=0o700, exist_ok=True)
@@ -868,11 +1485,11 @@ def run_tailnet_ssh(
             shell=False,
             timeout=timeout,
         )
-        result = {
+        result: SSHCommandResult = {
             "target": target,
             "exit_code": exit_code,
-            "stdout": stdout,
-            "stderr": stderr,
+            "stdout": str(stdout),
+            "stderr": str(stderr),
             "timed_out": timed_out,
             "truncated": truncated,
         }
@@ -890,6 +1507,14 @@ def run_tailnet_ssh(
         }
 
     duration_ms = int((time.monotonic() - started) * 1000)
+    auth.record_audit(
+        tool="run_tailnet_ssh",
+        target=target,
+        command=command,
+        exit_code=result["exit_code"],
+        timed_out=result["timed_out"],
+        duration_ms=duration_ms,
+    )
     logger.info(
         "tool=run_tailnet_ssh target=%s cwd=%s exit_code=%s timed_out=%s duration_ms=%d cmd=%r",
         target,
@@ -903,7 +1528,418 @@ def run_tailnet_ssh(
 
 
 @mcp.tool()
-def list_tailnet_hosts(online_only: bool = False, refresh: bool = False) -> dict:
+def read_file(
+    path: str,
+    host: str = "",
+    user: str = "",
+    offset: int = 0,
+    limit: int = 8000,
+    encoding: str = "utf-8",
+    timeout: int = 30,
+) -> FileReadResult:
+    """
+    Read a local or remote file slice safely with byte-range paging.
+    Args:
+        path: Local or remote file path (supports leading '~/')
+        host: Optional Tailscale/SSH host (empty means local Termux)
+        user: Optional SSH username when host is set
+        offset: Starting byte offset (>= 0)
+        limit: Maximum bytes to read (1-65536)
+        encoding: 'utf-8' (default) or 'base64' for binary files
+        timeout: Timeout in seconds for remote reads (1-300)
+    """
+    path_err = _validate_file_path(path)
+    if path_err:
+        return {
+            "path": path, "host": host, "offset": offset, "bytes_read": 0,
+            "total_size": None, "eof": False, "truncated": False,
+            "encoding": encoding, "content": "", "error": path_err,
+        }
+    if encoding not in ("utf-8", "base64"):
+        return {
+            "path": path, "host": host, "offset": offset, "bytes_read": 0,
+            "total_size": None, "eof": False, "truncated": False,
+            "encoding": encoding, "content": "", "error": "encoding must be 'utf-8' or 'base64'.",
+        }
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        return {
+            "path": path, "host": host, "offset": 0, "bytes_read": 0,
+            "total_size": None, "eof": False, "truncated": False,
+            "encoding": encoding, "content": "", "error": "offset must be an integer >= 0.",
+        }
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_FILE_READ_BYTES:
+        return {
+            "path": path, "host": host, "offset": offset, "bytes_read": 0,
+            "total_size": None, "eof": False, "truncated": False,
+            "encoding": encoding, "content": "", "error": f"limit must be between 1 and {MAX_FILE_READ_BYTES}.",
+        }
+
+    started = time.monotonic()
+    if not host:
+        target_path = Path(path).expanduser()
+        try:
+            st = target_path.stat()
+            if not target_path.is_file():
+                raise OSError(f"Not a regular file: {path}")
+            with target_path.open("rb") as fh:
+                fh.seek(offset)
+                data = fh.read(limit)
+            total_size = st.st_size
+            bytes_read = len(data)
+            eof = (offset + bytes_read) >= total_size
+            content = (
+                base64.b64encode(data).decode("ascii")
+                if encoding == "base64"
+                else data.decode("utf-8", errors="replace")
+            )
+            result: FileReadResult = {
+                "path": str(target_path), "host": "", "offset": offset,
+                "bytes_read": bytes_read, "total_size": total_size,
+                "eof": eof, "truncated": not eof, "encoding": encoding,
+                "content": content,
+            }
+            exit_code: int | None = 0
+        except OSError as exc:
+            result = {
+                "path": path, "host": "", "offset": offset, "bytes_read": 0,
+                "total_size": None, "eof": False, "truncated": False,
+                "encoding": encoding, "content": "", "error": f"Failed to read file: {exc}",
+            }
+            exit_code = None
+        duration_ms = int((time.monotonic() - started) * 1000)
+        auth.record_audit(
+            tool="read_file", target="local",
+            command=f"{path} offset={offset} limit={limit} enc={encoding}",
+            exit_code=exit_code, duration_ms=duration_ms,
+        )
+        return result
+
+    timeout_err = _validate_timeout(timeout)
+    if timeout_err:
+        return {
+            "path": path, "host": host, "offset": offset, "bytes_read": 0,
+            "total_size": None, "eof": False, "truncated": False,
+            "encoding": encoding, "content": "", "error": timeout_err,
+        }
+    ssh_err = _validate_ssh_inputs(host, user)
+    if ssh_err:
+        return {
+            "path": path, "host": host, "offset": offset, "bytes_read": 0,
+            "total_size": None, "eof": False, "truncated": False,
+            "encoding": encoding, "content": "", "error": ssh_err,
+        }
+
+    target = f"{user}@{host}" if user else host
+    pexpr = _remote_path_expr(path)
+    # Emit total size on stderr line after checking file existence, raw bytes on stdout.
+    remote_cmd = (
+        f"test -f {pexpr} || {{ echo 'Not a regular file' >&2; exit 2; }}; "
+        f"wc -c < {pexpr} >&2; "
+        f"tail -c +{offset + 1} -- {pexpr} | head -c {limit}"
+    )
+    if SSH_MULTIPLEX_ENABLED:
+        try:
+            (Path.home() / ".ssh").mkdir(mode=0o700, exist_ok=True)
+        except OSError:
+            pass
+    try:
+        rc, raw_out, raw_err, timed_out, _ = _run_with_process_group(
+            _build_ssh_cmd(target, remote_cmd),
+            shell=False,
+            timeout=timeout,
+            binary=True,
+        )
+        data = raw_out if isinstance(raw_out, bytes) else raw_out.encode("utf-8")
+        err_text = _decode_output(raw_err).strip()
+        if timed_out:
+            result = {
+                "path": path, "host": target, "offset": offset, "bytes_read": 0,
+                "total_size": None, "eof": False, "truncated": False,
+                "encoding": encoding, "content": "", "error": f"Remote read timed out after {timeout}s.",
+            }
+        elif rc != 0:
+            result = {
+                "path": path, "host": target, "offset": offset, "bytes_read": 0,
+                "total_size": None, "eof": False, "truncated": False,
+                "encoding": encoding, "content": "", "error": err_text or f"Remote read failed (exit {rc}).",
+            }
+        else:
+            total_size: int | None = None
+            first_line = err_text.splitlines()[0].strip() if err_text else ""
+            if first_line.isdigit():
+                total_size = int(first_line)
+            bytes_read = len(data)
+            eof = (total_size is not None and (offset + bytes_read) >= total_size) or (
+                total_size is None and bytes_read < limit
+            )
+            content = (
+                base64.b64encode(data).decode("ascii")
+                if encoding == "base64"
+                else data.decode("utf-8", errors="replace")
+            )
+            result = {
+                "path": path, "host": target, "offset": offset,
+                "bytes_read": bytes_read, "total_size": total_size,
+                "eof": eof, "truncated": not eof, "encoding": encoding,
+                "content": content,
+            }
+    except OSError as exc:
+        rc = None
+        timed_out = False
+        result = {
+            "path": path, "host": target, "offset": offset, "bytes_read": 0,
+            "total_size": None, "eof": False, "truncated": False,
+            "encoding": encoding, "content": "", "error": f"SSH execution failed: {exc}",
+        }
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    auth.record_audit(
+        tool="read_file", target=target,
+        command=f"{path} offset={offset} limit={limit} enc={encoding}",
+        exit_code=rc, timed_out=timed_out, duration_ms=duration_ms,
+    )
+    return result
+
+
+@mcp.tool()
+def write_file(
+    path: str,
+    content: str,
+    host: str = "",
+    user: str = "",
+    encoding: str = "utf-8",
+    create_dirs: bool = False,
+    verify_sha256: bool = True,
+    timeout: int = 45,
+) -> FileWriteResult:
+    """
+    Atomically write a local or remote file via temp file + rename (max 1 MiB).
+    Args:
+        path: Destination file path (supports leading '~/')
+        content: Text content (utf-8) or base64-encoded bytes
+        host: Optional Tailscale/SSH host (empty means local Termux)
+        user: Optional SSH username when host is set
+        encoding: 'utf-8' (default) or 'base64'
+        create_dirs: Create missing parent directories when True
+        verify_sha256: Verify written SHA-256 digest before atomic replace
+        timeout: Timeout in seconds for remote writes (1-300)
+    """
+    path_err = _validate_file_path(path)
+    if path_err:
+        return {"path": path, "host": host, "bytes_written": 0, "sha256": "", "verified": False, "error": path_err}
+    if encoding not in ("utf-8", "base64"):
+        return {
+            "path": path, "host": host, "bytes_written": 0, "sha256": "", "verified": False,
+            "error": "encoding must be 'utf-8' or 'base64'.",
+        }
+    try:
+        raw_bytes = (
+            base64.b64decode(content, validate=True)
+            if encoding == "base64"
+            else content.encode("utf-8")
+        )
+    except (ValueError, UnicodeEncodeError) as exc:
+        return {
+            "path": path, "host": host, "bytes_written": 0, "sha256": "", "verified": False,
+            "error": f"Invalid {encoding} content: {exc}",
+        }
+    if len(raw_bytes) > MAX_FILE_WRITE_BYTES:
+        return {
+            "path": path, "host": host, "bytes_written": 0, "sha256": "", "verified": False,
+            "error": f"Payload exceeds max write size ({MAX_FILE_WRITE_BYTES} bytes).",
+        }
+
+    expected_sha = hashlib.sha256(raw_bytes).hexdigest()
+    started = time.monotonic()
+
+    if not host:
+        target_path = Path(path).expanduser()
+        tmp_path: Path | None = None
+        try:
+            if create_dirs:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+            elif not target_path.parent.is_dir():
+                raise OSError(f"Parent directory does not exist: {target_path.parent}")
+            existed = target_path.exists()
+            fd, tmp_name = tempfile.mkstemp(prefix=".tailnet_mcp_tmp.", dir=str(target_path.parent))
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if existed:
+                shutil.copymode(target_path, tmp_path)
+            verified = False
+            if verify_sha256:
+                actual_sha = hashlib.sha256(tmp_path.read_bytes()).hexdigest()
+                if actual_sha != expected_sha:
+                    raise OSError("SHA-256 verification failed on staged temp file.")
+                verified = True
+            os.replace(tmp_path, target_path)
+            tmp_path = None
+            result: FileWriteResult = {
+                "path": str(target_path), "host": "",
+                "bytes_written": len(raw_bytes), "sha256": expected_sha,
+                "verified": verified,
+            }
+            exit_code: int | None = 0
+        except OSError as exc:
+            if tmp_path is not None and tmp_path.exists():
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+            result = {
+                "path": path, "host": "", "bytes_written": 0,
+                "sha256": expected_sha, "verified": False,
+                "error": f"Failed to write file: {exc}",
+            }
+            exit_code = None
+        duration_ms = int((time.monotonic() - started) * 1000)
+        auth.record_audit(
+            tool="write_file", target="local",
+            command=f"{path} bytes={len(raw_bytes)} sha256={expected_sha[:12]}",
+            exit_code=exit_code, duration_ms=duration_ms,
+        )
+        return result
+
+    timeout_err = _validate_timeout(timeout)
+    if timeout_err:
+        return {"path": path, "host": host, "bytes_written": 0, "sha256": "", "verified": False, "error": timeout_err}
+    ssh_err = _validate_ssh_inputs(host, user)
+    if ssh_err:
+        return {"path": path, "host": host, "bytes_written": 0, "sha256": "", "verified": False, "error": ssh_err}
+
+    target = f"{user}@{host}" if user else host
+    pexpr = _remote_path_expr(path)
+    mkdir_stmt = 'mkdir -p -- "$dir" || exit 2;' if create_dirs else 'test -d "$dir" || { echo "Parent directory does not exist" >&2; exit 2; };'
+    verify_stmt = (
+        f'if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum -- "$tmp" | awk \'{{print $1}}\'); '
+        f'elif command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 -- "$tmp" | awk \'{{print $1}}\'); '
+        f'else echo "NO_SHA256" >&2; exit 4; fi; '
+        f'test "$got" = "{expected_sha}" || {{ echo "SHA256 mismatch" >&2; exit 3; }};'
+        if verify_sha256
+        else ""
+    )
+    remote_cmd = (
+        f'target={pexpr}; dir=$(dirname -- "$target"); '
+        f"{mkdir_stmt} "
+        f'tmp=$(mktemp "$dir/.tailnet_mcp_tmp.XXXXXX") || exit 2; '
+        f'trap \'rm -f -- "$tmp"\' EXIT INT TERM; '
+        f'cat > "$tmp" || exit 2; '
+        f'if [ -e "$target" ]; then chmod --reference="$target" "$tmp" 2>/dev/null || true; fi; '
+        f"{verify_stmt} "
+        f'mv -f -- "$tmp" "$target" || exit 2; '
+        f'trap - EXIT INT TERM'
+    )
+    if SSH_MULTIPLEX_ENABLED:
+        try:
+            (Path.home() / ".ssh").mkdir(mode=0o700, exist_ok=True)
+        except OSError:
+            pass
+    try:
+        rc, _, raw_err, timed_out, _ = _run_with_process_group(
+            _build_ssh_cmd(target, remote_cmd),
+            shell=False,
+            timeout=timeout,
+            input_data=raw_bytes,
+            binary=True,
+        )
+        err_text = _decode_output(raw_err).strip()
+        if timed_out:
+            result = {
+                "path": path, "host": target, "bytes_written": 0,
+                "sha256": expected_sha, "verified": False,
+                "error": f"Remote write timed out after {timeout}s.",
+            }
+        elif rc != 0:
+            result = {
+                "path": path, "host": target, "bytes_written": 0,
+                "sha256": expected_sha, "verified": False,
+                "error": err_text or f"Remote write failed (exit {rc}).",
+            }
+        else:
+            result = {
+                "path": path, "host": target,
+                "bytes_written": len(raw_bytes), "sha256": expected_sha,
+                "verified": verify_sha256,
+            }
+    except OSError as exc:
+        rc = None
+        timed_out = False
+        result = {
+            "path": path, "host": target, "bytes_written": 0,
+            "sha256": expected_sha, "verified": False,
+            "error": f"SSH execution failed: {exc}",
+        }
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    auth.record_audit(
+        tool="write_file", target=target,
+        command=f"{path} bytes={len(raw_bytes)} sha256={expected_sha[:12]}",
+        exit_code=rc, timed_out=timed_out, duration_ms=duration_ms,
+    )
+    return result
+
+
+@mcp.tool()
+def tailnet_copy(src: str, dst: str, timeout: int = 120) -> CopyResult:
+    """
+    Copy a file between Termux and a Tailnet host (or relay between two Tailnet hosts via scp -3).
+    Endpoints use local paths or 'host:path' / 'user@host:path'.
+    """
+    timeout_err = _validate_timeout(timeout)
+    if timeout_err:
+        return {
+            "src": src, "dst": dst, "relay": False, "exit_code": None,
+            "stdout": "", "stderr": "", "timed_out": False, "truncated": False, "error": timeout_err,
+        }
+    src_remote, _, _, src_err = _parse_copy_endpoint(src)
+    if src_err:
+        return {
+            "src": src, "dst": dst, "relay": False, "exit_code": None,
+            "stdout": "", "stderr": "", "timed_out": False, "truncated": False, "error": f"Invalid src: {src_err}",
+        }
+    dst_remote, _, _, dst_err = _parse_copy_endpoint(dst)
+    if dst_err:
+        return {
+            "src": src, "dst": dst, "relay": False, "exit_code": None,
+            "stdout": "", "stderr": "", "timed_out": False, "truncated": False, "error": f"Invalid dst: {dst_err}",
+        }
+    relay = src_remote and dst_remote
+    if SSH_MULTIPLEX_ENABLED and (src_remote or dst_remote):
+        try:
+            (Path.home() / ".ssh").mkdir(mode=0o700, exist_ok=True)
+        except OSError:
+            pass
+    started = time.monotonic()
+    try:
+        exit_code, stdout, stderr, timed_out, truncated = _run_with_process_group(
+            _build_scp_cmd(src, dst, relay=relay),
+            shell=False,
+            timeout=timeout,
+        )
+        result: CopyResult = {
+            "src": src, "dst": dst, "relay": relay,
+            "exit_code": exit_code, "stdout": str(stdout), "stderr": str(stderr),
+            "timed_out": timed_out, "truncated": truncated,
+        }
+        if timed_out:
+            result["error"] = f"Copy timed out after {timeout}s."
+    except OSError as exc:
+        result = {
+            "src": src, "dst": dst, "relay": relay, "exit_code": None,
+            "stdout": "", "stderr": "", "timed_out": False, "truncated": False,
+            "error": f"scp execution failed: {exc}",
+        }
+    duration_ms = int((time.monotonic() - started) * 1000)
+    auth.record_audit(
+        tool="tailnet_copy", target=dst, command=f"{src} -> {dst} relay={relay}",
+        exit_code=result["exit_code"], timed_out=result["timed_out"], duration_ms=duration_ms,
+    )
+    return result
+
+
+@mcp.tool()
+def list_tailnet_hosts(online_only: bool = False, refresh: bool = False) -> TailnetHostsResult:
     """
     List known SSH host aliases from ~/.ssh/config and peers from Tailscale status.
     Args:
@@ -913,6 +1949,12 @@ def list_tailnet_hosts(online_only: bool = False, refresh: bool = False) -> dict
     ssh_hosts = _parse_ssh_config_hosts()
     peers, ts_warning = _query_tailscale_peers(online_only=online_only, refresh=refresh)
     warnings = [ts_warning] if ts_warning else []
+    auth.record_audit(
+        tool="list_tailnet_hosts",
+        target="tailnet",
+        command=f"online_only={online_only} refresh={refresh}",
+        exit_code=0 if not warnings else 1,
+    )
     logger.info(
         "tool=list_tailnet_hosts online_only=%s refresh=%s ssh_hosts=%d tailscale_peers=%d warnings=%d",
         online_only,
