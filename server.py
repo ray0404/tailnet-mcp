@@ -1,4 +1,5 @@
 import base64
+import concurrent.futures
 import contextlib
 import hashlib
 import html
@@ -77,6 +78,14 @@ ADMIN_SESSION_TTL_SECONDS = 300
 MAX_ADMIN_SESSIONS = 16
 MAX_FILE_READ_BYTES = 65536
 MAX_FILE_WRITE_BYTES = 1_048_576
+MAX_BATCH_HOSTS = 32
+MAX_BATCH_CONCURRENCY = 10
+BATCH_STDOUT_CHARS = 2000
+BATCH_STDERR_CHARS = 1000
+JOBS_DIR = Path(os.environ.get("MCP_JOBS_DIR", str(DB_PATH.parent / "jobs")))
+MAX_ACTIVE_JOBS = 16
+JOB_POLL_MAX_BYTES = 65536
+JOB_RETENTION_ROWS = 100
 
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9:][A-Za-z0-9._:%\[\]-]*$")
 _SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
@@ -174,6 +183,72 @@ class CopyResult(TypedDict):
     stderr: str
     timed_out: bool
     truncated: bool
+    error: NotRequired[str]
+
+
+class BatchSummary(TypedDict):
+    total: int
+    ok: int
+    failed: int
+    timed_out: int
+    blocked: int
+
+
+class BatchResult(TypedDict):
+    summary: BatchSummary
+    results: list[SSHCommandResult]
+    error: NotRequired[str]
+
+
+class JobStartResult(TypedDict):
+    job_id: str
+    status: str
+    host: str
+    pid: int | None
+    started_at: int
+    blocked: NotRequired[bool]
+    error: NotRequired[str]
+
+
+class JobPollResult(TypedDict):
+    job_id: str
+    status: str
+    host: str
+    command: str
+    pid: int | None
+    exit_code: int | None
+    started_at: int
+    finished_at: int | None
+    stdout: str
+    stderr: str
+    next_stdout_offset: int
+    next_stderr_offset: int
+    stdout_total_bytes: int
+    stderr_total_bytes: int
+    done: bool
+    error: NotRequired[str]
+
+
+class JobCancelResult(TypedDict):
+    job_id: str
+    status: str
+    signal_sent: bool
+    error: NotRequired[str]
+
+
+class JobSummary(TypedDict):
+    job_id: str
+    status: str
+    host: str
+    command: str
+    pid: int | None
+    exit_code: int | None
+    started_at: int
+    finished_at: int | None
+
+
+class JobListResult(TypedDict):
+    jobs: list[JobSummary]
     error: NotRequired[str]
 
 logger = logging.getLogger("tailnet_mcp")
@@ -663,6 +738,21 @@ class SQLitePinOAuthProvider(InMemoryOAuthProvider):
                     duration_ms INTEGER NOT NULL DEFAULT 0,
                     blocked INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS jobs (
+                    job_id TEXT PRIMARY KEY,
+                    client_id TEXT,
+                    host TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    cwd TEXT,
+                    pid INTEGER,
+                    status TEXT NOT NULL,
+                    exit_code INTEGER,
+                    started_at INTEGER NOT NULL,
+                    finished_at INTEGER,
+                    stdout_path TEXT NOT NULL,
+                    stderr_path TEXT NOT NULL,
+                    error TEXT
+                );
                 """
             )
             # Lightweight migration for pre-v0.2 DBs without access_tokens.refresh_token
@@ -984,11 +1074,366 @@ class SQLitePinOAuthProvider(InMemoryOAuthProvider):
         return removed
 
 
+_JOB_FINAL_STATES = frozenset({"completed", "failed", "cancelled", "orphaned"})
+_VALID_JOB_STATUS_FILTERS = frozenset({"", "running", "completed", "failed", "cancelled", "orphaned"})
+
+
+def _read_spool_slice(path_str: str, offset: int, max_bytes: int) -> tuple[str, int, int]:
+    """Read an incremental UTF-8 chunk from a job spool file."""
+    path = Path(path_str)
+    if not path.is_file():
+        return "", offset, 0
+    try:
+        total = path.stat().st_size
+        safe_offset = min(offset, total)
+        with path.open("rb") as fh:
+            fh.seek(safe_offset)
+            data = fh.read(max_bytes)
+        return data.decode("utf-8", errors="replace"), safe_offset + len(data), total
+    except OSError:
+        return "", offset, 0
+
+
+class JobManager:
+    """Detached background job runner backed by SQLite metadata and 0600 spool files."""
+
+    def __init__(self, provider: SQLitePinOAuthProvider, jobs_dir: Path | None = None) -> None:
+        self.provider = provider
+        self.jobs_dir = jobs_dir if jobs_dir is not None else provider.db_path.parent / "jobs"
+        self._lock = threading.Lock()
+        self._procs: dict[str, subprocess.Popen] = {}
+        self._reconcile_on_startup()
+
+    def _ensure_jobs_dir(self) -> None:
+        self.jobs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(self.jobs_dir, 0o700)
+
+    def _reconcile_on_startup(self) -> None:
+        try:
+            with self.provider._open_db() as conn:
+                rows = conn.execute(
+                    "SELECT job_id, pid FROM jobs WHERE status = 'running'"
+                ).fetchall()
+                now = int(time.time())
+                for job_id, pid in rows:
+                    alive = False
+                    if pid is not None:
+                        try:
+                            os.kill(pid, 0)
+                            alive = True
+                        except ProcessLookupError:
+                            alive = False
+                        except PermissionError:
+                            alive = True
+                    if not alive:
+                        conn.execute(
+                            "UPDATE jobs SET status = 'orphaned', finished_at = ?, error = ? "
+                            "WHERE job_id = ?",
+                            (now, "Server restarted and process is no longer running.", job_id),
+                        )
+        except sqlite3.Error as exc:
+            logger.warning("Failed to reconcile background jobs on startup: %s", exc)
+
+    def _prune_old_jobs(self) -> None:
+        with self.provider._open_db() as conn:
+            rows = conn.execute(
+                "SELECT job_id, stdout_path, stderr_path FROM jobs "
+                "WHERE status != 'running' ORDER BY started_at DESC"
+            ).fetchall()
+            to_remove = rows[JOB_RETENTION_ROWS:]
+            for job_id, out_path, err_path in to_remove:
+                conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
+                for p in (out_path, err_path):
+                    with contextlib.suppress(OSError):
+                        Path(p).unlink()
+
+    def _count_running(self) -> int:
+        with self.provider._open_db() as conn:
+            return int(
+                conn.execute("SELECT COUNT(*) FROM jobs WHERE status = 'running'").fetchone()[0]
+            )
+
+    def _watch_job(self, job_id: str, proc: subprocess.Popen) -> None:
+        rc = proc.wait()
+        finished_at = int(time.time())
+        with self._lock:
+            self._procs.pop(job_id, None)
+        final_status = "completed" if rc == 0 else "failed"
+        try:
+            with self.provider._open_db() as conn:
+                conn.execute(
+                    "UPDATE jobs SET status = ?, exit_code = ?, finished_at = ? "
+                    "WHERE job_id = ? AND status = 'running'",
+                    (final_status, rc, finished_at, job_id),
+                )
+            self._prune_old_jobs()
+        except sqlite3.Error as exc:
+            logger.warning("Failed to finalize job %s: %s", job_id, exc)
+
+    def start(
+        self,
+        command: str,
+        *,
+        host: str = "",
+        user: str = "",
+        cwd: str | None = None,
+        confirm: bool = False,
+    ) -> JobStartResult:
+        now = int(time.time())
+        if not command or not command.strip():
+            return {
+                "job_id": "", "status": "error", "host": host or "local",
+                "pid": None, "started_at": now, "error": "command must be non-empty.",
+            }
+        if BLOCK_DESTRUCTIVE and not confirm:
+            reason = _check_destructive_command(command)
+            if reason:
+                self.provider.record_audit(
+                    tool="start_job", target=host or "local", command=command,
+                    exit_code=None, blocked=True,
+                )
+                return {
+                    "job_id": "", "status": "blocked", "host": host or "local",
+                    "pid": None, "started_at": now, "blocked": True,
+                    "error": f"Blocked by destructive-command policy ({reason}). Re-run with confirm=True if intentional.",
+                }
+
+        target_label = "local"
+        local_cwd: str | None = None
+        if host:
+            ssh_err = _validate_ssh_inputs(host, user)
+            if ssh_err:
+                return {
+                    "job_id": "", "status": "error", "host": host,
+                    "pid": None, "started_at": now, "error": ssh_err,
+                }
+            remote_cmd, cwd_err = _build_remote_command(command, cwd)
+            if cwd_err or remote_cmd is None:
+                return {
+                    "job_id": "", "status": "error", "host": host,
+                    "pid": None, "started_at": now, "error": cwd_err or "Invalid cwd.",
+                }
+            target_label = f"{user}@{host}" if user else host
+            if SSH_MULTIPLEX_ENABLED:
+                with contextlib.suppress(OSError):
+                    (Path.home() / ".ssh").mkdir(mode=0o700, exist_ok=True)
+            spawn_cmd: str | list[str] = _build_ssh_cmd(target_label, remote_cmd)
+            use_shell = False
+        else:
+            if cwd:
+                candidate = Path(cwd).expanduser()
+                if not candidate.exists() or not candidate.is_dir():
+                    return {
+                        "job_id": "", "status": "error", "host": "local",
+                        "pid": None, "started_at": now,
+                        "error": f"Invalid cwd: directory does not exist ({cwd}).",
+                    }
+                local_cwd = str(candidate)
+            spawn_cmd = command
+            use_shell = True
+
+        with self._lock:
+            if self._count_running() >= MAX_ACTIVE_JOBS:
+                return {
+                    "job_id": "", "status": "error", "host": target_label,
+                    "pid": None, "started_at": now,
+                    "error": f"Active job limit ({MAX_ACTIVE_JOBS}) reached. Poll or cancel existing jobs first.",
+                }
+            self._ensure_jobs_dir()
+            job_id = secrets.token_hex(8)
+            stdout_path = self.jobs_dir / f"{job_id}.out"
+            stderr_path = self.jobs_dir / f"{job_id}.err"
+            out_fd = os.open(stdout_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            err_fd = os.open(stderr_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            try:
+                proc = subprocess.Popen(
+                    spawn_cmd,
+                    shell=use_shell,
+                    cwd=local_cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_fd,
+                    stderr=err_fd,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                os.close(out_fd)
+                os.close(err_fd)
+                with contextlib.suppress(OSError):
+                    stdout_path.unlink()
+                    stderr_path.unlink()
+                return {
+                    "job_id": "", "status": "error", "host": target_label,
+                    "pid": None, "started_at": now, "error": f"Failed to start job: {exc}",
+                }
+            os.close(out_fd)
+            os.close(err_fd)
+
+            client_id = _current_client_id()
+            with self.provider._open_db() as conn:
+                conn.execute(
+                    "INSERT INTO jobs "
+                    "(job_id, client_id, host, command, cwd, pid, status, exit_code, started_at, finished_at, stdout_path, stderr_path, error) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, ?, NULL, ?, ?, NULL)",
+                    (
+                        job_id, client_id, target_label, _preview_command(command, limit=240),
+                        cwd, proc.pid, now, str(stdout_path), str(stderr_path),
+                    ),
+                )
+            self._procs[job_id] = proc
+
+        watcher = threading.Thread(target=self._watch_job, args=(job_id, proc), daemon=True)
+        watcher.start()
+        self.provider.record_audit(
+            tool="start_job", target=target_label, command=command, exit_code=None,
+        )
+        return {
+            "job_id": job_id,
+            "status": "running",
+            "host": target_label,
+            "pid": proc.pid,
+            "started_at": now,
+        }
+
+    def poll(
+        self,
+        job_id: str,
+        *,
+        stdout_offset: int = 0,
+        stderr_offset: int = 0,
+        max_bytes: int = 8000,
+    ) -> JobPollResult:
+        if isinstance(stdout_offset, bool) or not isinstance(stdout_offset, int) or stdout_offset < 0:
+            return {
+                "job_id": job_id, "status": "error", "host": "", "command": "",
+                "pid": None, "exit_code": None, "started_at": 0, "finished_at": None,
+                "stdout": "", "stderr": "", "next_stdout_offset": 0, "next_stderr_offset": 0,
+                "stdout_total_bytes": 0, "stderr_total_bytes": 0, "done": False,
+                "error": "stdout_offset must be >= 0.",
+            }
+        if isinstance(stderr_offset, bool) or not isinstance(stderr_offset, int) or stderr_offset < 0:
+            return {
+                "job_id": job_id, "status": "error", "host": "", "command": "",
+                "pid": None, "exit_code": None, "started_at": 0, "finished_at": None,
+                "stdout": "", "stderr": "", "next_stdout_offset": 0, "next_stderr_offset": 0,
+                "stdout_total_bytes": 0, "stderr_total_bytes": 0, "done": False,
+                "error": "stderr_offset must be >= 0.",
+            }
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1 or max_bytes > JOB_POLL_MAX_BYTES:
+            return {
+                "job_id": job_id, "status": "error", "host": "", "command": "",
+                "pid": None, "exit_code": None, "started_at": 0, "finished_at": None,
+                "stdout": "", "stderr": "", "next_stdout_offset": stdout_offset,
+                "next_stderr_offset": stderr_offset, "stdout_total_bytes": 0,
+                "stderr_total_bytes": 0, "done": False,
+                "error": f"max_bytes must be between 1 and {JOB_POLL_MAX_BYTES}.",
+            }
+        with self.provider._open_db() as conn:
+            row = conn.execute(
+                "SELECT job_id, host, command, pid, status, exit_code, started_at, finished_at, "
+                "stdout_path, stderr_path, error FROM jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return {
+                "job_id": job_id, "status": "not_found", "host": "", "command": "",
+                "pid": None, "exit_code": None, "started_at": 0, "finished_at": None,
+                "stdout": "", "stderr": "", "next_stdout_offset": stdout_offset,
+                "next_stderr_offset": stderr_offset, "stdout_total_bytes": 0,
+                "stderr_total_bytes": 0, "done": False, "error": f"Job not found: {job_id}",
+            }
+        jid, host, cmd, pid, status, rc, started_at, finished_at, out_path, err_path, err = row
+        out_chunk, next_out, total_out = _read_spool_slice(out_path, stdout_offset, max_bytes)
+        err_chunk, next_err, total_err = _read_spool_slice(err_path, stderr_offset, max_bytes)
+        res: JobPollResult = {
+            "job_id": jid,
+            "status": status,
+            "host": host,
+            "command": cmd,
+            "pid": pid,
+            "exit_code": rc,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "stdout": out_chunk,
+            "stderr": err_chunk,
+            "next_stdout_offset": next_out,
+            "next_stderr_offset": next_err,
+            "stdout_total_bytes": total_out,
+            "stderr_total_bytes": total_err,
+            "done": status in _JOB_FINAL_STATES,
+        }
+        if err:
+            res["error"] = err
+        return res
+
+    def cancel(self, job_id: str) -> JobCancelResult:
+        with self.provider._open_db() as conn:
+            row = conn.execute(
+                "SELECT pid, status, host, command FROM jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return {"job_id": job_id, "status": "not_found", "signal_sent": False, "error": f"Job not found: {job_id}"}
+        pid, status, host, cmd = row
+        if status != "running":
+            return {"job_id": job_id, "status": status, "signal_sent": False}
+
+        signal_sent = False
+        if pid is not None:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+                signal_sent = True
+            except (ProcessLookupError, PermissionError):
+                signal_sent = False
+
+        with self.provider._open_db() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = 'cancelled', finished_at = ? "
+                "WHERE job_id = ? AND status = 'running'",
+                (int(time.time()), job_id),
+            )
+        self.provider.record_audit(
+            tool="cancel_job", target=host, command=f"job_id={job_id} ({cmd})", exit_code=None,
+        )
+        return {"job_id": job_id, "status": "cancelled", "signal_sent": signal_sent}
+
+    def list(self, *, status: str = "", limit: int = 25) -> JobListResult:
+        if status not in _VALID_JOB_STATUS_FILTERS:
+            return {
+                "jobs": [],
+                "error": f"Invalid status filter: {status}. Use one of running, completed, failed, cancelled, orphaned.",
+            }
+        bounded = max(1, min(int(limit), JOB_RETENTION_ROWS))
+        with self.provider._open_db() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT job_id, status, host, command, pid, exit_code, started_at, finished_at "
+                    "FROM jobs WHERE status = ? ORDER BY started_at DESC LIMIT ?",
+                    (status, bounded),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT job_id, status, host, command, pid, exit_code, started_at, finished_at "
+                    "FROM jobs ORDER BY started_at DESC LIMIT ?",
+                    (bounded,),
+                ).fetchall()
+        return {
+            "jobs": [
+                {
+                    "job_id": r[0], "status": r[1], "host": r[2], "command": r[3],
+                    "pid": r[4], "exit_code": r[5], "started_at": r[6], "finished_at": r[7],
+                }
+                for r in rows
+            ]
+        }
+
+
 auth = SQLitePinOAuthProvider(
     db_path=DB_PATH,
     base_url=PUBLIC_URL,
     client_registration_options=ClientRegistrationOptions(enabled=True),
 )
+jobs = JobManager(provider=auth, jobs_dir=JOBS_DIR)
 mcp = FastMCP("Tailnet Control Bridge", auth=auth)
 
 _CONSENT_HEADERS = {
@@ -1968,6 +2413,131 @@ def list_tailnet_hosts(online_only: bool = False, refresh: bool = False) -> Tail
         "tailscale_peers": peers,
         "warnings": warnings,
     }
+
+
+@mcp.tool()
+def run_tailnet_batch(
+    hosts: list[str],
+    command: str,
+    user: str = "",
+    cwd: str | None = None,
+    timeout: int = 30,
+    max_concurrency: int = 5,
+    confirm: bool = False,
+) -> BatchResult:
+    """
+    Execute a shell command concurrently across multiple Tailnet SSH hosts.
+    Reuses multiplexed SSH sockets and caps per-host output to keep context lean.
+    """
+    unique_hosts: list[str] = []
+    seen: set[str] = set()
+    for h in hosts:
+        if h not in seen:
+            seen.add(h)
+            unique_hosts.append(h)
+
+    if not unique_hosts:
+        return {
+            "summary": {"total": 0, "ok": 0, "failed": 0, "timed_out": 0, "blocked": 0},
+            "results": [],
+            "error": "hosts must contain at least one hostname.",
+        }
+    if len(unique_hosts) > MAX_BATCH_HOSTS:
+        return {
+            "summary": {"total": len(unique_hosts), "ok": 0, "failed": 0, "timed_out": 0, "blocked": 0},
+            "results": [],
+            "error": f"hosts exceeds maximum batch size ({MAX_BATCH_HOSTS}).",
+        }
+    if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1:
+        return {
+            "summary": {"total": len(unique_hosts), "ok": 0, "failed": 0, "timed_out": 0, "blocked": 0},
+            "results": [],
+            "error": "max_concurrency must be an integer >= 1.",
+        }
+
+    workers = min(max_concurrency, MAX_BATCH_CONCURRENCY, len(unique_hosts))
+    started = time.monotonic()
+
+    def _run_one(h: str) -> SSHCommandResult:
+        res = run_tailnet_ssh(h, command, user=user, timeout=timeout, cwd=cwd, confirm=confirm)
+        if len(res["stdout"]) > BATCH_STDOUT_CHARS or len(res["stderr"]) > BATCH_STDERR_CHARS:
+            res = dict(res)  # type: ignore[assignment]
+            res["stdout"] = res["stdout"][-BATCH_STDOUT_CHARS:]
+            res["stderr"] = res["stderr"][-BATCH_STDERR_CHARS:]
+            res["truncated"] = True
+        return res
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        ordered_results = list(pool.map(_run_one, unique_hosts))
+
+    summary: BatchSummary = {
+        "total": len(ordered_results),
+        "ok": sum(1 for r in ordered_results if r["exit_code"] == 0),
+        "failed": sum(
+            1 for r in ordered_results
+            if r["exit_code"] != 0 and not r["timed_out"] and not r.get("blocked")
+        ),
+        "timed_out": sum(1 for r in ordered_results if r["timed_out"]),
+        "blocked": sum(1 for r in ordered_results if r.get("blocked")),
+    }
+    duration_ms = int((time.monotonic() - started) * 1000)
+    auth.record_audit(
+        tool="run_tailnet_batch",
+        target=f"{len(unique_hosts)} hosts",
+        command=command,
+        exit_code=0 if summary["ok"] == summary["total"] else 1,
+        timed_out=summary["timed_out"] > 0,
+        blocked=summary["blocked"] > 0,
+        duration_ms=duration_ms,
+    )
+    logger.info(
+        "tool=run_tailnet_batch hosts=%d ok=%d failed=%d timed_out=%d blocked=%d duration_ms=%d",
+        summary["total"], summary["ok"], summary["failed"], summary["timed_out"], summary["blocked"], duration_ms,
+    )
+    return {"summary": summary, "results": ordered_results}
+
+
+@mcp.tool()
+def start_job(
+    command: str,
+    host: str = "",
+    user: str = "",
+    cwd: str | None = None,
+    confirm: bool = False,
+) -> JobStartResult:
+    """
+    Launch a detached background command locally or on a Tailnet host via SSH.
+    Use poll_job() to stream output incrementally and cancel_job() to terminate it.
+    """
+    return jobs.start(command, host=host, user=user, cwd=cwd, confirm=confirm)
+
+
+@mcp.tool()
+def poll_job(
+    job_id: str,
+    stdout_offset: int = 0,
+    stderr_offset: int = 0,
+    max_bytes: int = 8000,
+) -> JobPollResult:
+    """Read incremental stdout/stderr output and status for a background job."""
+    return jobs.poll(
+        job_id,
+        stdout_offset=stdout_offset,
+        stderr_offset=stderr_offset,
+        max_bytes=max_bytes,
+    )
+
+
+@mcp.tool()
+def cancel_job(job_id: str) -> JobCancelResult:
+    """Cancel a running background job by terminating its process group."""
+    return jobs.cancel(job_id)
+
+
+@mcp.tool()
+def list_jobs(status: str = "", limit: int = 25) -> JobListResult:
+    """List recent background jobs, optionally filtered by status."""
+    return jobs.list(status=status, limit=limit)
 
 
 if __name__ == "__main__":

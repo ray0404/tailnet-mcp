@@ -5,3 +5,4 @@ oauth_state.db*
 repo*
 __pycache__/
 *.py[cod]
+jobs/

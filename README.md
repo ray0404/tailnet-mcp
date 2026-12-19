@@ -295,6 +295,19 @@ Copy files between Termux and a Tailnet host—or relay directly between two Tai
 | `dst` | `str` | *(required)* | Local path or `host:path` / `user@host:path` |
 | `timeout` | `int` | `120` | Max copy duration in seconds (`1`–`300`) |
 
+### `run_tailnet_batch`
+
+Run one shell command concurrently across up to `32` unique Tailnet SSH hosts (`max_concurrency` default `5`, cap `10`), reusing multiplexed SSH sockets and capping per-host output (`2000` stdout / `1000` stderr chars) with a `{total, ok, failed, timed_out, blocked}` summary.
+
+### Background Jobs (`start_job`, `poll_job`, `cancel_job`, `list_jobs`)
+
+Run detached long-lived commands locally or over SSH without hitting the 300s tool timeout or Funnel request timeouts. Job metadata is stored in an additive SQLite `jobs` table (`oauth_state.db`) with `0600` stdout/stderr spool files under `MCP_JOBS_DIR` (`0700`). Dead `"running"` jobs are reconciled as `"orphaned"` on server restart.
+
+- `start_job(command, host="", user="", cwd=None, confirm=False)` — launch detached job (max `16` active)
+- `poll_job(job_id, stdout_offset=0, stderr_offset=0, max_bytes=8000)` — incremental byte-offset log reading
+- `cancel_job(job_id)` — kill the full process group and mark `"cancelled"`
+- `list_jobs(status="", limit=25)` — list recent jobs (optional filter: `running`, `completed`, `failed`, `cancelled`, `orphaned`)
+
 ### Admin Control Plane (`GET`/`POST /admin`)
 
 PIN-gated Starlette dashboard (same `MCP_ADMIN_PIN`, rate limiter, and security headers as `/consent`) using short-lived in-memory CSRF session tokens (`5m` TTL) to view registered OAuth clients, revoke active access/refresh tokens by SHA-256 prefix (raw tokens are never rendered in HTML), revoke clients, and inspect the latest 50 rows of the SQLite `audit_log` table.
@@ -321,6 +334,7 @@ PIN-gated Starlette dashboard (same `MCP_ADMIN_PIN`, rate limiter, and security 
 | `MCP_SSH_CONTROL_PATH` | OpenSSH `ControlPath` template (defaults to `%d/.ssh/cm-%C` for Termux path-length safety) | `%d/.ssh/cm-%C` |
 | `MCP_STATELESS_HTTP` | Run FastMCP Streamable HTTP in stateless mode (`1`/`true` to enable; resilient to mid-sequence restarts) | `0` |
 | `MCP_BLOCK_DESTRUCTIVE` | Enable destructive-command policy guard on shell/SSH tools (override per-call with `confirm=True`) | `0` |
+| `MCP_JOBS_DIR` | Directory for `0600` background job stdout/stderr spool files (`0700` dir) | `<db-parent>/jobs` |
 | `FASTMCP_HTTP_ALLOWED_HOSTS` | JSON array of allowed `Host` headers for FastMCP DNS-rebinding protection | Set in `start.sh` (`["termux.dab-ilish.ts.net", "127.0.0.1", "localhost"]`) |
 
 ---

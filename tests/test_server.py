@@ -199,31 +199,35 @@ class SQLiteOAuthProviderTests(unittest.TestCase):
 
     def test_migrates_legacy_access_tokens_table(self) -> None:
         legacy_db = Path(self.tmp.name) / "legacy.db"
-        with sqlite3.connect(legacy_db) as conn:
-            conn.executescript(
-                """
-                CREATE TABLE clients (client_id TEXT PRIMARY KEY, data TEXT NOT NULL);
-                CREATE TABLE access_tokens (
-                    token TEXT PRIMARY KEY,
-                    client_id TEXT NOT NULL,
-                    scopes TEXT NOT NULL,
-                    expires_at INTEGER,
-                    resource TEXT
-                );
-                CREATE TABLE refresh_tokens (
-                    token TEXT PRIMARY KEY,
-                    client_id TEXT NOT NULL,
-                    scopes TEXT NOT NULL,
-                    expires_at INTEGER
-                );
-                """
-            )
+        conn = sqlite3.connect(legacy_db)
+        try:
+            with conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE clients (client_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                    CREATE TABLE access_tokens (
+                        token TEXT PRIMARY KEY,
+                        client_id TEXT NOT NULL,
+                        scopes TEXT NOT NULL,
+                        expires_at INTEGER,
+                        resource TEXT
+                    );
+                    CREATE TABLE refresh_tokens (
+                        token TEXT PRIMARY KEY,
+                        client_id TEXT NOT NULL,
+                        scopes TEXT NOT NULL,
+                        expires_at INTEGER
+                    );
+                    """
+                )
+        finally:
+            conn.close()
         migrated = server.SQLitePinOAuthProvider(
             db_path=legacy_db,
             base_url="https://example.ts.net",
             client_registration_options=ClientRegistrationOptions(enabled=True),
         )
-        with migrated._connect() as conn:
+        with migrated._open_db() as conn:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(access_tokens)")}
         self.assertIn("refresh_token", cols)
 
@@ -278,7 +282,7 @@ class SQLiteOAuthProviderTests(unittest.TestCase):
 
     def test_expired_tokens_pruned_on_load_state(self) -> None:
         past = int(time.time()) - 60
-        with self.provider._connect() as conn:
+        with self.provider._open_db() as conn:
             conn.execute(
                 "INSERT INTO access_tokens (token, client_id, scopes, expires_at, resource, refresh_token) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -295,7 +299,7 @@ class SQLiteOAuthProviderTests(unittest.TestCase):
         )
         self.assertEqual(reloaded.access_tokens, {})
         self.assertEqual(reloaded.refresh_tokens, {})
-        with reloaded._connect() as conn:
+        with reloaded._open_db() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM access_tokens").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM refresh_tokens").fetchone()[0], 0)
 
@@ -771,14 +775,124 @@ class ToolTests(unittest.TestCase):
             for name in (
                 "run_termux_command",
                 "run_tailnet_ssh",
+                "run_tailnet_batch",
                 "list_tailnet_hosts",
                 "read_file",
                 "write_file",
                 "tailnet_copy",
+                "start_job",
+                "poll_job",
+                "cancel_job",
+                "list_jobs",
             ):
                 self.assertIn(name, by_name)
                 self.assertIsNotNone(by_name[name].output_schema, f"{name} missing output_schema")
         asyncio.run(check())
+
+    def test_run_tailnet_batch_summary_dedup_and_truncation(self) -> None:
+        def fake_ssh(host: str, command: str, **kwargs):
+            if host == "ok.ts.net":
+                return {
+                    "target": host, "exit_code": 0,
+                    "stdout": "X" * 2500, "stderr": "",
+                    "timed_out": False, "truncated": False,
+                }
+            if host == "fail.ts.net":
+                return {
+                    "target": host, "exit_code": 2,
+                    "stdout": "", "stderr": "boom",
+                    "timed_out": False, "truncated": False,
+                }
+            return {
+                "target": host, "exit_code": None,
+                "stdout": "", "stderr": "",
+                "timed_out": True, "truncated": False, "error": "timeout",
+            }
+
+        empty_res = server.run_tailnet_batch([], "uptime")
+        self.assertIn("error", empty_res)
+
+        with mock.patch("server.run_tailnet_ssh", side_effect=fake_ssh):
+            res = server.run_tailnet_batch(
+                ["ok.ts.net", "fail.ts.net", "slow.ts.net", "ok.ts.net"],
+                "uptime",
+                max_concurrency=3,
+            )
+        self.assertEqual(res["summary"], {"total": 3, "ok": 1, "failed": 1, "timed_out": 1, "blocked": 0})
+        self.assertEqual([r["target"] for r in res["results"]], ["ok.ts.net", "fail.ts.net", "slow.ts.net"])
+        self.assertTrue(res["results"][0]["truncated"])
+        self.assertEqual(len(res["results"][0]["stdout"]), server.BATCH_STDOUT_CHARS)
+
+    def test_background_jobs_lifecycle_polling_cancel_and_reconcile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            test_auth = server.SQLitePinOAuthProvider(
+                db_path=tmp_path / "jobs.db",
+                base_url="https://example.ts.net",
+                client_registration_options=ClientRegistrationOptions(enabled=True),
+            )
+            jm = server.JobManager(provider=test_auth, jobs_dir=tmp_path / "jobs")
+            with mock.patch.object(server, "auth", test_auth), mock.patch.object(server, "jobs", jm):
+                # 1. Run short job and poll incrementally
+                started = server.start_job("echo FIRST; echo ERR1 >&2; sleep 0.1; echo SECOND")
+                self.assertEqual(started["status"], "running")
+                jid = started["job_id"]
+                self.assertEqual(stat.S_IMODE((tmp_path / "jobs").stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((tmp_path / "jobs" / f"{jid}.out").stat().st_mode), 0o600)
+
+                out_off = 0
+                err_off = 0
+                collected_out = []
+                collected_err = []
+                final_poll = None
+                for _ in range(40):
+                    p = server.poll_job(jid, stdout_offset=out_off, stderr_offset=err_off, max_bytes=100)
+                    collected_out.append(p["stdout"])
+                    collected_err.append(p["stderr"])
+                    out_off = p["next_stdout_offset"]
+                    err_off = p["next_stderr_offset"]
+                    if p["done"]:
+                        final_poll = p
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(final_poll)
+                self.assertEqual(final_poll["status"], "completed")
+                self.assertEqual(final_poll["exit_code"], 0)
+                self.assertEqual("".join(collected_out), "FIRST\nSECOND\n")
+                self.assertEqual("".join(collected_err), "ERR1\n")
+
+                # 2. Cancel long-running job
+                long_job = server.start_job("sleep 30 & wait")
+                ljid = long_job["job_id"]
+                self.assertEqual(long_job["status"], "running")
+                cancelled = server.cancel_job(ljid)
+                self.assertEqual(cancelled["status"], "cancelled")
+                self.assertTrue(cancelled["signal_sent"])
+                poll_c = server.poll_job(ljid)
+                self.assertTrue(poll_c["done"])
+                self.assertEqual(poll_c["status"], "cancelled")
+
+                # 3. List jobs filter
+                listed = server.list_jobs(status="completed")
+                self.assertEqual(len(listed["jobs"]), 1)
+                self.assertEqual(listed["jobs"][0]["job_id"], jid)
+
+                # 4. Guard integration
+                with mock.patch.object(server, "BLOCK_DESTRUCTIVE", True):
+                    blk = server.start_job("rm -rf /")
+                    self.assertTrue(blk.get("blocked"))
+
+                # 5. Reconcile orphaned job from dead PID on restart
+                with test_auth._open_db() as conn:
+                    conn.execute(
+                        "INSERT INTO jobs (job_id, host, command, pid, status, started_at, stdout_path, stderr_path) "
+                        "VALUES ('orphan1', 'local', 'echo x', 999999, 'running', ?, ?, ?)",
+                        (int(time.time()), str(tmp_path / "jobs" / "orphan1.out"), str(tmp_path / "jobs" / "orphan1.err")),
+                    )
+                jm2 = server.JobManager(provider=test_auth, jobs_dir=tmp_path / "jobs")
+                orphan_poll = jm2.poll("orphan1")
+                self.assertEqual(orphan_poll["status"], "orphaned")
+                self.assertTrue(orphan_poll["done"])
 
 
 if __name__ == "__main__":
