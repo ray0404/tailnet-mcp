@@ -1,0 +1,5 @@
+.venv/
+.env.local
+oauth_state.db*
+.jref/
+repo*
